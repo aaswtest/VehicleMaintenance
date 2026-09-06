@@ -1,0 +1,40 @@
+# deps
+node_modules/
+.pnpm-store/
+
+# builds
+.next/
+out/
+dist/
+build/
+bin/
+*.test
+
+# turbo
+.turbo/
+
+# env
+.env
+.env.local
+.env.*.local
+
+# go
+vendor/
+coverage.out
+
+# editors / os
+.DS_Store
+.idea/
+*.swp
+
+# local data
+tmp/
+.data/
+*.tsbuildinfo
+*.pem
+*.p8
+*.key
+*.dump
+
+# Local documentation
+/.internal/

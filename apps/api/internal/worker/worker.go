@@ -1,0 +1,106 @@
+// Package worker runs the background job pool.
+//
+// The queue is River, backed by the same Postgres as the application (§04), so
+// Phase 1 has no Redis or SQS to operate. Only one job exists at this stage —
+// pruning expired refresh tokens — but the pool, migrations and periodic
+// scheduling are in place, which is what Phase 2's nightly projection run and
+// Phase 3's OCR pipeline plug into.
+package worker
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/riverqueue/river"
+	"github.com/riverqueue/river/riverdriver/riverpgxv5"
+	"github.com/riverqueue/river/rivermigrate"
+
+	"github.com/alanmorrison/garage-logbook/apps/api/internal/db"
+)
+
+// CleanupExpiredTokensArgs prunes refresh tokens that expired long enough ago to
+// be useless for replay detection.
+type CleanupExpiredTokensArgs struct{}
+
+func (CleanupExpiredTokensArgs) Kind() string { return "cleanup_expired_tokens" }
+
+type cleanupExpiredTokensWorker struct {
+	river.WorkerDefaults[CleanupExpiredTokensArgs]
+	store *db.Store
+}
+
+func (w *cleanupExpiredTokensWorker) Work(ctx context.Context, _ *river.Job[CleanupExpiredTokensArgs]) error {
+	if err := w.store.DeleteExpiredRefreshTokens(ctx); err != nil {
+		return fmt.Errorf("delete expired refresh tokens: %w", err)
+	}
+	slog.InfoContext(ctx, "pruned expired refresh tokens")
+	return nil
+}
+
+// Pool owns the River client.
+type Pool struct {
+	client *river.Client[pgx.Tx]
+}
+
+// Migrate brings River's own tables up to date. Kept separate from the
+// application migrations because River owns that schema, not us.
+func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
+	migrator, err := rivermigrate.New(riverpgxv5.New(pool), nil)
+	if err != nil {
+		return fmt.Errorf("create river migrator: %w", err)
+	}
+	if _, err := migrator.Migrate(ctx, rivermigrate.DirectionUp, nil); err != nil {
+		return fmt.Errorf("run river migrations: %w", err)
+	}
+	return nil
+}
+
+// New builds the job pool. maxWorkers of zero picks a small default suited to
+// the single modest instance the plan budgets for (§12).
+func New(store *db.Store, maxWorkers int) (*Pool, error) {
+	if maxWorkers <= 0 {
+		maxWorkers = 5
+	}
+
+	workers := river.NewWorkers()
+	river.AddWorker(workers, &cleanupExpiredTokensWorker{store: store})
+
+	client, err := river.NewClient(riverpgxv5.New(store.Pool), &river.Config{
+		Queues: map[string]river.QueueConfig{
+			river.QueueDefault: {MaxWorkers: maxWorkers},
+		},
+		Workers: workers,
+		PeriodicJobs: []*river.PeriodicJob{
+			river.NewPeriodicJob(
+				river.PeriodicInterval(24*time.Hour),
+				func() (river.JobArgs, *river.InsertOpts) {
+					return CleanupExpiredTokensArgs{}, nil
+				},
+				&river.PeriodicJobOpts{RunOnStart: true},
+			),
+		},
+	})
+	if err != nil {
+		return nil, fmt.Errorf("create river client: %w", err)
+	}
+	return &Pool{client: client}, nil
+}
+
+func (p *Pool) Start(ctx context.Context) error {
+	if err := p.client.Start(ctx); err != nil {
+		return fmt.Errorf("start river client: %w", err)
+	}
+	slog.Info("worker pool started")
+	return nil
+}
+
+func (p *Pool) Stop(ctx context.Context) error {
+	if err := p.client.Stop(ctx); err != nil {
+		return fmt.Errorf("stop river client: %w", err)
+	}
+	return nil
+}

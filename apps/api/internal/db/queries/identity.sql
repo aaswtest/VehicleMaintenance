@@ -1,0 +1,67 @@
+-- name: CreateAccount :one
+INSERT INTO accounts (email, password_hash, apple_subject, display_name, distance_unit, currency, locale)
+VALUES ($1, $2, $3, $4, $5, $6, $7)
+RETURNING *;
+
+-- name: GetAccountByID :one
+SELECT * FROM accounts WHERE id = $1;
+
+-- name: GetAccountByEmail :one
+SELECT * FROM accounts WHERE email = $1;
+
+-- name: GetAccountByAppleSubject :one
+SELECT * FROM accounts WHERE apple_subject = $1;
+
+-- name: UpdateAccountProfile :one
+UPDATE accounts
+SET display_name   = COALESCE(sqlc.narg('display_name'), display_name),
+    distance_unit  = COALESCE(sqlc.narg('distance_unit'), distance_unit),
+    currency       = COALESCE(sqlc.narg('currency'), currency),
+    locale         = COALESCE(sqlc.narg('locale'), locale)
+WHERE id = sqlc.arg('id')
+RETURNING *;
+
+-- name: SetAccountPasswordHash :exec
+UPDATE accounts SET password_hash = $2 WHERE id = $1;
+
+-- name: LinkAppleSubject :one
+UPDATE accounts SET apple_subject = $2 WHERE id = $1 RETURNING *;
+
+-- name: CreateRefreshToken :one
+INSERT INTO refresh_tokens (account_id, token_hash, expires_at, user_agent)
+VALUES ($1, $2, $3, $4)
+RETURNING *;
+
+-- name: GetRefreshTokenByHash :one
+SELECT * FROM refresh_tokens WHERE token_hash = $1;
+
+-- name: RotateRefreshToken :exec
+UPDATE refresh_tokens SET rotated_to = $2, revoked_at = now() WHERE id = $1;
+
+-- name: RevokeRefreshToken :exec
+UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL;
+
+-- name: RevokeRefreshTokensForAccount :exec
+UPDATE refresh_tokens SET revoked_at = now() WHERE account_id = $1 AND revoked_at IS NULL;
+
+-- name: DeleteExpiredRefreshTokens :exec
+DELETE FROM refresh_tokens WHERE expires_at < now() - interval '30 days';
+
+-- name: EnsureEntitlement :one
+INSERT INTO entitlements (account_id)
+VALUES ($1)
+ON CONFLICT (account_id) DO UPDATE SET account_id = EXCLUDED.account_id
+RETURNING *;
+
+-- name: GetEntitlement :one
+SELECT * FROM entitlements WHERE account_id = $1;
+
+-- name: UpsertEntitlement :one
+INSERT INTO entitlements (account_id, tier, source, external_ref, unlocked_at)
+VALUES ($1, $2, $3, $4, $5)
+ON CONFLICT (account_id) DO UPDATE
+SET tier         = EXCLUDED.tier,
+    source       = EXCLUDED.source,
+    external_ref = EXCLUDED.external_ref,
+    unlocked_at  = EXCLUDED.unlocked_at
+RETURNING *;

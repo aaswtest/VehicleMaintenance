@@ -1,0 +1,444 @@
+// Package identity owns accounts, credentials and sessions.
+package identity
+
+import (
+	"context"
+	"fmt"
+	"net/mail"
+	"strings"
+	"time"
+	"unicode/utf8"
+
+	"github.com/google/uuid"
+	"golang.org/x/crypto/bcrypt"
+
+	"github.com/alanmorrison/garage-logbook/apps/api/internal/config"
+	"github.com/alanmorrison/garage-logbook/apps/api/internal/db"
+	"github.com/alanmorrison/garage-logbook/apps/api/internal/db/sqlcgen"
+	"github.com/alanmorrison/garage-logbook/apps/api/internal/httpx"
+	"github.com/alanmorrison/garage-logbook/apps/api/internal/units"
+)
+
+type Service struct {
+	store  *db.Store
+	tokens *tokenIssuer
+	apple  *appleVerifier
+	cfg    config.Auth
+}
+
+func NewService(store *db.Store, cfg config.Auth) *Service {
+	return &Service{
+		store:  store,
+		tokens: newTokenIssuer(cfg.JWTSecret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL),
+		apple:  newAppleVerifier(cfg.AppleClientID),
+		cfg:    cfg,
+	}
+}
+
+// Account is the client-facing view. The password hash and Apple subject never
+// leave the service.
+type Account struct {
+	ID           uuid.UUID `json:"id"`
+	Email        string    `json:"email"`
+	DisplayName  string    `json:"display_name"`
+	DistanceUnit string    `json:"distance_unit"`
+	Currency     string    `json:"currency"`
+	Locale       string    `json:"locale"`
+	Tier         string    `json:"tier"`
+	HasPassword  bool      `json:"has_password"`
+	HasApple     bool      `json:"has_apple"`
+	CreatedAt    time.Time `json:"created_at"`
+}
+
+func toAccount(row sqlcgen.Account, tier string) Account {
+	return Account{
+		ID:           row.ID,
+		Email:        row.Email,
+		DisplayName:  row.DisplayName,
+		DistanceUnit: row.DistanceUnit,
+		Currency:     row.Currency,
+		Locale:       row.Locale,
+		Tier:         tier,
+		HasPassword:  row.PasswordHash != nil,
+		HasApple:     row.AppleSubject != nil,
+		CreatedAt:    row.CreatedAt,
+	}
+}
+
+// Session is what a successful sign-in returns.
+type Session struct {
+	Account               Account   `json:"account"`
+	AccessToken           string    `json:"access_token"`
+	AccessTokenExpiresAt  time.Time `json:"access_token_expires_at"`
+	RefreshToken          string    `json:"refresh_token"`
+	RefreshTokenExpiresAt time.Time `json:"refresh_token_expires_at"`
+}
+
+// --- registration & sign-in ---
+
+func (s *Service) Register(ctx context.Context, email, password, displayName, userAgent string) (*Session, error) {
+	normalized, err := normalizeEmail(email)
+	if err != nil {
+		return nil, err
+	}
+	if err := validatePassword(password); err != nil {
+		return nil, err
+	}
+
+	hash, err := bcrypt.GenerateFromPassword([]byte(password), bcrypt.DefaultCost)
+	if err != nil {
+		return nil, httpx.Internal(fmt.Errorf("hash password: %w", err))
+	}
+
+	hashStr := string(hash)
+	account, err := s.store.CreateAccount(ctx, sqlcgen.CreateAccountParams{
+		Email:        normalized,
+		PasswordHash: &hashStr,
+		DisplayName:  strings.TrimSpace(displayName),
+		DistanceUnit: units.UnitMiles,
+		Currency:     "USD",
+		Locale:       "en-US",
+	})
+	if err != nil {
+		if db.IsUniqueViolation(err, "accounts_email_key") {
+			// Deliberately explicit. Address enumeration is a real concern for
+			// consumer apps, but a silent failure here produces far more support
+			// load than it prevents, and the sign-in form already reveals the
+			// same fact through password reset.
+			return nil, httpx.Conflict("email_taken", "An account with that email already exists.")
+		}
+		return nil, httpx.Internal(fmt.Errorf("create account: %w", err))
+	}
+
+	if _, err := s.store.EnsureEntitlement(ctx, account.ID); err != nil {
+		return nil, httpx.Internal(fmt.Errorf("ensure entitlement: %w", err))
+	}
+
+	return s.startSession(ctx, account, "free", userAgent)
+}
+
+func (s *Service) Login(ctx context.Context, email, password, userAgent string) (*Session, error) {
+	normalized, err := normalizeEmail(email)
+	if err != nil {
+		return nil, errInvalidCredentials
+	}
+
+	account, err := s.store.GetAccountByEmail(ctx, normalized)
+	if err != nil {
+		if db.IsNotFound(err) {
+			// Spend a comparable amount of time either way so response latency
+			// does not reveal whether the address exists.
+			bcryptDummyCompare(password)
+			return nil, errInvalidCredentials
+		}
+		return nil, httpx.Internal(fmt.Errorf("lookup account: %w", err))
+	}
+
+	if account.PasswordHash == nil {
+		bcryptDummyCompare(password)
+		return nil, httpx.BadRequest("password_not_set",
+			"This account signs in with Apple. Use Sign in with Apple, or set a password first.")
+	}
+	if err := bcrypt.CompareHashAndPassword([]byte(*account.PasswordHash), []byte(password)); err != nil {
+		return nil, errInvalidCredentials
+	}
+
+	tier := s.tierFor(ctx, account.ID)
+	return s.startSession(ctx, account, tier, userAgent)
+}
+
+var errInvalidCredentials = httpx.Unauthorized("That email and password combination is not recognised.")
+
+// bcryptDummyCompare burns roughly one bcrypt round so that a missing account
+// and a wrong password take similar time.
+func bcryptDummyCompare(password string) {
+	const dummy = "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+	_ = bcrypt.CompareHashAndPassword([]byte(dummy), []byte(password))
+}
+
+// SignInWithApple verifies an Apple identity token and signs in or creates the
+// matching account. Apple only sends the email on the very first authorisation,
+// so the subject is the durable key.
+func (s *Service) SignInWithApple(ctx context.Context, identityToken, userAgent string) (*Session, error) {
+	if !s.cfg.AppleEnabled() {
+		return nil, &httpx.Error{
+			Status:  501,
+			Code:    "apple_not_configured",
+			Message: "Sign in with Apple is not configured on this server.",
+		}
+	}
+
+	claims, err := s.apple.verify(ctx, identityToken)
+	if err != nil {
+		return nil, httpx.Unauthorized("That Apple identity token could not be verified.")
+	}
+
+	account, err := s.store.GetAccountByAppleSubject(ctx, &claims.Subject)
+	switch {
+	case err == nil:
+		tier := s.tierFor(ctx, account.ID)
+		return s.startSession(ctx, account, tier, userAgent)
+	case !db.IsNotFound(err):
+		return nil, httpx.Internal(fmt.Errorf("lookup apple account: %w", err))
+	}
+
+	// No account for this subject. If the verified email already exists, link
+	// the two rather than creating a duplicate garage.
+	if claims.Email != "" {
+		existing, lookupErr := s.store.GetAccountByEmail(ctx, strings.ToLower(claims.Email))
+		if lookupErr == nil {
+			linked, linkErr := s.store.LinkAppleSubject(ctx, sqlcgen.LinkAppleSubjectParams{
+				ID:           existing.ID,
+				AppleSubject: &claims.Subject,
+			})
+			if linkErr != nil {
+				return nil, httpx.Internal(fmt.Errorf("link apple subject: %w", linkErr))
+			}
+			return s.startSession(ctx, linked, s.tierFor(ctx, linked.ID), userAgent)
+		}
+		if !db.IsNotFound(lookupErr) {
+			return nil, httpx.Internal(fmt.Errorf("lookup account by email: %w", lookupErr))
+		}
+	}
+
+	email := strings.ToLower(claims.Email)
+	if email == "" {
+		// Apple withheld the address (private relay, or a repeat authorisation).
+		// A synthetic address keeps the NOT NULL contract without inventing a
+		// deliverable one.
+		email = fmt.Sprintf("apple-%s@users.noreply.garage-logbook.app", claims.Subject)
+	}
+
+	account, err = s.store.CreateAccount(ctx, sqlcgen.CreateAccountParams{
+		Email:        email,
+		AppleSubject: &claims.Subject,
+		DisplayName:  "",
+		DistanceUnit: units.UnitMiles,
+		Currency:     "USD",
+		Locale:       "en-US",
+	})
+	if err != nil {
+		return nil, httpx.Internal(fmt.Errorf("create apple account: %w", err))
+	}
+	if _, err := s.store.EnsureEntitlement(ctx, account.ID); err != nil {
+		return nil, httpx.Internal(fmt.Errorf("ensure entitlement: %w", err))
+	}
+	return s.startSession(ctx, account, "free", userAgent)
+}
+
+// --- sessions ---
+
+func (s *Service) startSession(ctx context.Context, account sqlcgen.Account, tier, userAgent string) (*Session, error) {
+	accessToken, accessExpiry, err := s.tokens.issueAccessToken(account.ID, tier)
+	if err != nil {
+		return nil, httpx.Internal(err)
+	}
+
+	plaintext, hash, err := newRefreshToken()
+	if err != nil {
+		return nil, httpx.Internal(err)
+	}
+	refreshExpiry := time.Now().Add(s.cfg.RefreshTokenTTL)
+
+	if _, err := s.store.CreateRefreshToken(ctx, sqlcgen.CreateRefreshTokenParams{
+		AccountID: account.ID,
+		TokenHash: hash,
+		ExpiresAt: refreshExpiry,
+		UserAgent: truncate(userAgent, 400),
+	}); err != nil {
+		return nil, httpx.Internal(fmt.Errorf("store refresh token: %w", err))
+	}
+
+	return &Session{
+		Account:               toAccount(account, tier),
+		AccessToken:           accessToken,
+		AccessTokenExpiresAt:  accessExpiry,
+		RefreshToken:          plaintext,
+		RefreshTokenExpiresAt: refreshExpiry,
+	}, nil
+}
+
+// Refresh rotates a refresh token.
+//
+// Presenting a token that was already rotated means the token leaked and is
+// being replayed, so every session for that account is revoked rather than just
+// rejecting the one request.
+func (s *Service) Refresh(ctx context.Context, presented, userAgent string) (*Session, error) {
+	if presented == "" {
+		return nil, httpx.Unauthorized("A refresh token is required.")
+	}
+
+	row, err := s.store.GetRefreshTokenByHash(ctx, hashRefreshToken(presented))
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, httpx.Unauthorized("That session is no longer valid. Please sign in again.")
+		}
+		return nil, httpx.Internal(fmt.Errorf("lookup refresh token: %w", err))
+	}
+
+	if row.RotatedTo != nil || row.RevokedAt != nil {
+		if err := s.store.RevokeRefreshTokensForAccount(ctx, row.AccountID); err != nil {
+			return nil, httpx.Internal(fmt.Errorf("revoke reused session family: %w", err))
+		}
+		return nil, httpx.Unauthorized("That session was already used and has been revoked. Please sign in again.")
+	}
+	if time.Now().After(row.ExpiresAt) {
+		return nil, httpx.Unauthorized("That session has expired. Please sign in again.")
+	}
+
+	account, err := s.store.GetAccountByID(ctx, row.AccountID)
+	if err != nil {
+		return nil, httpx.Internal(fmt.Errorf("load account for refresh: %w", err))
+	}
+
+	session, err := s.startSession(ctx, account, s.tierFor(ctx, account.ID), userAgent)
+	if err != nil {
+		return nil, err
+	}
+
+	newRow, err := s.store.GetRefreshTokenByHash(ctx, hashRefreshToken(session.RefreshToken))
+	if err != nil {
+		return nil, httpx.Internal(fmt.Errorf("reload rotated token: %w", err))
+	}
+	if err := s.store.RotateRefreshToken(ctx, sqlcgen.RotateRefreshTokenParams{
+		ID:        row.ID,
+		RotatedTo: &newRow.ID,
+	}); err != nil {
+		return nil, httpx.Internal(fmt.Errorf("mark token rotated: %w", err))
+	}
+
+	return session, nil
+}
+
+func (s *Service) Logout(ctx context.Context, presented string) error {
+	if presented == "" {
+		return nil
+	}
+	row, err := s.store.GetRefreshTokenByHash(ctx, hashRefreshToken(presented))
+	if err != nil {
+		// Already gone: logout is idempotent.
+		return nil
+	}
+	if err := s.store.RevokeRefreshToken(ctx, row.ID); err != nil {
+		return httpx.Internal(fmt.Errorf("revoke refresh token: %w", err))
+	}
+	return nil
+}
+
+func (s *Service) LogoutEverywhere(ctx context.Context, accountID uuid.UUID) error {
+	if err := s.store.RevokeRefreshTokensForAccount(ctx, accountID); err != nil {
+		return httpx.Internal(fmt.Errorf("revoke all sessions: %w", err))
+	}
+	return nil
+}
+
+// --- profile ---
+
+func (s *Service) Me(ctx context.Context, accountID uuid.UUID) (*Account, error) {
+	row, err := s.store.GetAccountByID(ctx, accountID)
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, httpx.NotFound("account")
+		}
+		return nil, httpx.Internal(fmt.Errorf("load account: %w", err))
+	}
+	account := toAccount(row, s.tierFor(ctx, accountID))
+	return &account, nil
+}
+
+type ProfileUpdate struct {
+	DisplayName  *string `json:"display_name"`
+	DistanceUnit *string `json:"distance_unit"`
+	Currency     *string `json:"currency"`
+	Locale       *string `json:"locale"`
+}
+
+func (s *Service) UpdateProfile(ctx context.Context, accountID uuid.UUID, in ProfileUpdate) (*Account, error) {
+	fields := map[string]string{}
+
+	if in.DistanceUnit != nil {
+		normalized := units.NormalizeUnit(*in.DistanceUnit)
+		if normalized == "" {
+			fields["distance_unit"] = "Must be km or mi."
+		} else {
+			in.DistanceUnit = &normalized
+		}
+	}
+	if in.Currency != nil {
+		code := strings.ToUpper(strings.TrimSpace(*in.Currency))
+		if len(code) != 3 {
+			fields["currency"] = "Must be a three-letter currency code."
+		} else {
+			in.Currency = &code
+		}
+	}
+	if in.DisplayName != nil && utf8.RuneCountInString(*in.DisplayName) > 120 {
+		fields["display_name"] = "Must be 120 characters or fewer."
+	}
+	if len(fields) > 0 {
+		return nil, httpx.Invalid(fields)
+	}
+
+	row, err := s.store.UpdateAccountProfile(ctx, sqlcgen.UpdateAccountProfileParams{
+		ID:           accountID,
+		DisplayName:  in.DisplayName,
+		DistanceUnit: in.DistanceUnit,
+		Currency:     in.Currency,
+		Locale:       in.Locale,
+	})
+	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, httpx.NotFound("account")
+		}
+		return nil, httpx.Internal(fmt.Errorf("update profile: %w", err))
+	}
+	account := toAccount(row, s.tierFor(ctx, accountID))
+	return &account, nil
+}
+
+// tierFor reads the entitlement, defaulting to free. A billing read failing
+// should never block a sign-in, so the error is swallowed in favour of the
+// least-privileged answer.
+func (s *Service) tierFor(ctx context.Context, accountID uuid.UUID) string {
+	ent, err := s.store.GetEntitlement(ctx, accountID)
+	if err != nil {
+		return "free"
+	}
+	return ent.Tier
+}
+
+// --- validation ---
+
+func normalizeEmail(raw string) (string, error) {
+	trimmed := strings.ToLower(strings.TrimSpace(raw))
+	if trimmed == "" {
+		return "", httpx.Invalid(map[string]string{"email": "Required."})
+	}
+	if len(trimmed) > 254 {
+		return "", httpx.Invalid(map[string]string{"email": "That address is too long."})
+	}
+	addr, err := mail.ParseAddress(trimmed)
+	if err != nil || addr.Address != trimmed {
+		return "", httpx.Invalid(map[string]string{"email": "That does not look like an email address."})
+	}
+	return trimmed, nil
+}
+
+func validatePassword(password string) error {
+	switch {
+	case utf8.RuneCountInString(password) < 10:
+		return httpx.Invalid(map[string]string{"password": "Must be at least 10 characters."})
+	case len(password) > 72:
+		// bcrypt silently truncates beyond 72 bytes, which would make the tail of
+		// a long passphrase meaningless. Reject instead of quietly ignoring it.
+		return httpx.Invalid(map[string]string{"password": "Must be 72 bytes or fewer."})
+	}
+	return nil
+}
+
+func truncate(s string, max int) string {
+	if len(s) <= max {
+		return s
+	}
+	return s[:max]
+}

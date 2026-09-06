@@ -1,0 +1,55 @@
+name: garage-logbook
+
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: garage
+      POSTGRES_PASSWORD: ${GARAGE_DB_PASSWORD:?set GARAGE_DB_PASSWORD}
+      POSTGRES_DB: garage
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U garage -d garage"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+
+  # S3-compatible object store for receipts and vehicle photos in local dev.
+  minio:
+    image: minio/minio:latest
+    command: server /data --console-address ":9001"
+    environment:
+      MINIO_ROOT_USER: garage
+      MINIO_ROOT_PASSWORD: ${GARAGE_S3_SECRET_ACCESS_KEY:?set GARAGE_S3_SECRET_ACCESS_KEY}
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    volumes:
+      - miniodata:/data
+    healthcheck:
+      test: ["CMD", "mc", "ready", "local"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+
+  # Creates the bucket once minio is up, then exits.
+  minio-init:
+    image: minio/mc:latest
+    depends_on:
+      minio:
+        condition: service_healthy
+    environment:
+      MINIO_PASSWORD: ${GARAGE_S3_SECRET_ACCESS_KEY:?set GARAGE_S3_SECRET_ACCESS_KEY}
+    entrypoint: >
+      /bin/sh -c '
+      mc alias set local http://minio:9000 garage "$$MINIO_PASSWORD" &&
+      mc mb --ignore-existing local/garage-attachments &&
+      echo "bucket ready"
+      '
+
+volumes:
+  pgdata:
+  miniodata:
