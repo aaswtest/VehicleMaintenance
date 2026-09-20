@@ -52,7 +52,7 @@ func (h *Handler) create(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, err)
 		return
 	}
-	vehicle, err := h.svc.Create(r.Context(), httpx.MustAccountID(r.Context()), httpx.Tier(r.Context()), in)
+	vehicle, err := h.svc.Create(r.Context(), httpx.MustAccountID(r.Context()), in)
 	if err != nil {
 		httpx.Fail(w, r, err)
 		return

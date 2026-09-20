@@ -12,10 +12,7 @@ import (
 
 type ctxKey int
 
-const (
-	accountKey ctxKey = iota
-	entitlementKey
-)
+const accountKey ctxKey = 0
 
 // WithAccountID stores the authenticated account on the request context.
 func WithAccountID(ctx context.Context, id uuid.UUID) context.Context {
@@ -39,19 +36,13 @@ func MustAccountID(ctx context.Context) uuid.UUID {
 	return id
 }
 
-// WithTier stores the account's entitlement tier so handlers can gate on it
-// without a second database read.
-func WithTier(ctx context.Context, tier string) context.Context {
-	return context.WithValue(ctx, entitlementKey, tier)
-}
-
-func Tier(ctx context.Context) string {
-	tier, _ := ctx.Value(entitlementKey).(string)
-	if tier == "" {
-		return "free"
-	}
-	return tier
-}
+// There is deliberately no Tier helper here.
+//
+// One used to exist, carrying the entitlement tier from the access-token claim
+// so handlers could gate "without a second database read". That saved a lookup
+// and cost correctness: the claim is fixed when the token is minted, so an
+// account that had just paid went on being refused for the remainder of the
+// token's life. Authorization decisions read the entitlements table.
 
 // RequestLogger emits one structured line per request. Health checks are logged
 // at debug so they do not drown out real traffic.

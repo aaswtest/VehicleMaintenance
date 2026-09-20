@@ -190,13 +190,13 @@ func (s *Service) Get(ctx context.Context, accountID, vehicleID uuid.UUID) (*Veh
 
 // --- writes ---
 
-func (s *Service) Create(ctx context.Context, accountID uuid.UUID, tier string, in VehicleInput) (*Vehicle, error) {
+func (s *Service) Create(ctx context.Context, accountID uuid.UUID, in VehicleInput) (*Vehicle, error) {
 	normalized, err := s.normalizeInput(in)
 	if err != nil {
 		return nil, err
 	}
 
-	if err := s.enforceVehicleLimit(ctx, accountID, tier); err != nil {
+	if err := s.enforceVehicleLimit(ctx, accountID); err != nil {
 		return nil, err
 	}
 
@@ -498,12 +498,24 @@ func (s *Service) CacheVINDecode(ctx context.Context, accountID, vehicleID uuid.
 
 // --- helpers ---
 
-// enforceVehicleLimit applies the free-tier cap (§12). It is checked on create
-// only: an account that downgrades keeps read access to everything it already
-// entered, because taking a user's own maintenance history away would be
-// indefensible.
-func (s *Service) enforceVehicleLimit(ctx context.Context, accountID uuid.UUID, tier string) error {
-	if tier != "free" {
+// enforceVehicleLimit applies the free-tier cap (§12).
+//
+// The tier is read from the entitlements table on every call, never from the
+// access-token claim. Gating on the claim meant an account that had just paid
+// kept being told to pay for the rest of the token's 15-minute life — and on
+// the Stripe webhook path that is unavoidable, because the grant happens
+// server-to-server with no session to re-issue. Correctness is worth one
+// primary-key lookup on an action that happens a handful of times per account.
+//
+// Checked on create only: an account that downgrades keeps read access to
+// everything it already entered, because taking a user's own maintenance
+// history away would be indefensible.
+func (s *Service) enforceVehicleLimit(ctx context.Context, accountID uuid.UUID) error {
+	entitlement, err := s.store.EnsureEntitlement(ctx, accountID)
+	if err != nil {
+		return httpx.Internal(fmt.Errorf("load entitlement: %w", err))
+	}
+	if entitlement.Tier != "free" {
 		return nil
 	}
 	count, err := s.store.CountVehicles(ctx, accountID)

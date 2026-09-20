@@ -1,6 +1,7 @@
 package identity
 
 import (
+	"fmt"
 	"net/http"
 	"strings"
 
@@ -157,8 +158,19 @@ func (h *Handler) logoutAll(w http.ResponseWriter, r *http.Request) {
 	httpx.Respond(w, http.StatusNoContent, nil)
 }
 
-// RequireAuth rejects requests without a valid access token and puts the account
-// id and entitlement tier on the context for downstream handlers.
+// RequireAuth rejects requests without a valid access token and puts the
+// account id on the context for downstream handlers.
+//
+// The account is confirmed to still exist on every request. A valid signature
+// and an unexpired claim only prove the token was minted here and is recent —
+// not that its subject still exists. Without this check, a token for a deleted
+// account kept working for the rest of its 15-minute life: reads succeeded
+// against an empty garage, /me returned a confusing 404, and writes failed as
+// foreign-key violations surfaced as 500s.
+//
+// The cost is one indexed primary-key lookup per authenticated request. If that
+// ever shows up in a profile, the answer is a short-TTL cache keyed by account
+// id — not removing the check.
 func (s *Service) RequireAuth(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw := bearerToken(r)
@@ -179,8 +191,17 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 			return
 		}
 
+		exists, err := s.store.AccountExists(r.Context(), accountID)
+		if err != nil {
+			httpx.Fail(w, r, httpx.Internal(fmt.Errorf("verify account still exists: %w", err)))
+			return
+		}
+		if !exists {
+			httpx.Fail(w, r, httpx.Unauthorized("That session is no longer valid. Please sign in again."))
+			return
+		}
+
 		ctx := httpx.WithAccountID(r.Context(), accountID)
-		ctx = httpx.WithTier(ctx, claims.Tier)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

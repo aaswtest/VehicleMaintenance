@@ -93,16 +93,25 @@ check "third vehicle blocked" "$(echo "$blocked" | jq -r .error.code)" "free_tie
 checkout=$(post /v1/billing/checkout '')
 check "stub checkout unlocks the account" "$(echo "$checkout" | jq -r .stub)" "true"
 
-# The tier is a token claim, so unlocking requires a fresh access token.
+# Deliberately reuses the SAME access token that was just refused.
+#
+# The cap is read from the entitlements table, not from the token claim, so
+# paying has to take effect immediately — on the real Stripe webhook path the
+# grant arrives server-to-server and there is no session to re-issue. An earlier
+# version of this test refreshed the token first, which quietly asserted the bug
+# instead of catching it.
+v3=$(post /v1/vehicles '{"nickname":"Third Car"}')
+check "unlock applies without a new token" "$(echo "$v3" | jq -r .nickname)" "Third Car"
+check "entitlement is lifetime" "$(get /v1/billing/entitlement | jq -r .tier)" "lifetime"
+check "paid tier has no vehicle cap" "$(get /v1/billing/entitlement | jq -r .vehicle_limit)" "null"
+
+# Rotate anyway, so the rest of the suite runs on a fresh token.
 refresh_body="{\"refresh_token\":\"$REFRESH\"}"
 session=$(curl -sS -X POST "$API/v1/auth/refresh" -H "$JSON" -d "$refresh_body")
 TOKEN=$(echo "$session" | jq -r .access_token)
 REFRESH_2=$(echo "$session" | jq -r .refresh_token)
 AUTH="Authorization: Bearer $TOKEN"
-v3=$(post /v1/vehicles '{"nickname":"Third Car"}')
-check "third vehicle allowed after unlock" "$(echo "$v3" | jq -r .nickname)" "Third Car"
-check "entitlement is lifetime" "$(get /v1/billing/entitlement | jq -r .tier)" "lifetime"
-check "paid tier has no vehicle cap" "$(get /v1/billing/entitlement | jq -r .vehicle_limit)" "null"
+check "refreshed token still authorises" "$(get /v1/billing/entitlement | jq -r .tier)" "lifetime"
 
 section "maintenance items"
 body="{\"service_def_id\":\"$OIL_DEF\",\"interval_months\":12,\"interval_meters\":10000000}"

@@ -82,3 +82,11 @@ SELECT
 FROM accounts a
 LEFT JOIN entitlements e ON e.account_id = a.id
 ORDER BY a.created_at;
+
+-- Existence check for the auth middleware.
+--
+-- Returns a single boolean rather than the account row: this runs on every
+-- authenticated request and nothing in the middleware needs the columns.
+--
+-- name: AccountExists :one
+SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1);

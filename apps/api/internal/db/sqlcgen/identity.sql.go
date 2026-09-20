@@ -12,6 +12,21 @@ import (
 	"github.com/google/uuid"
 )
 
+const accountExists = `-- name: AccountExists :one
+SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1)
+`
+
+// Existence check for the auth middleware.
+//
+// Returns a single boolean rather than the account row: this runs on every
+// authenticated request and nothing in the middleware needs the columns.
+func (q *Queries) AccountExists(ctx context.Context, id uuid.UUID) (bool, error) {
+	row := q.db.QueryRow(ctx, accountExists, id)
+	var exists bool
+	err := row.Scan(&exists)
+	return exists, err
+}
+
 const createAccount = `-- name: CreateAccount :one
 INSERT INTO accounts (email, password_hash, apple_subject, display_name, distance_unit, currency, locale)
 VALUES ($1, $2, $3, $4, $5, $6, $7)

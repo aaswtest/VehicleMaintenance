@@ -12,9 +12,13 @@ import (
 	"github.com/google/uuid"
 )
 
-// Claims is the access-token payload. It is deliberately thin: the account id
-// and the entitlement tier, nothing that could go stale in a way that matters
-// over the token's 15-minute life.
+// Claims is the access-token payload.
+//
+// Tier is informational only — useful when reading a token during debugging,
+// and never a basis for authorization. It is fixed when the token is minted, so
+// it is stale the moment an account's entitlement changes; anything that gates
+// on the tier reads the entitlements table instead. The account id is the only
+// claim here that is safe to trust for the token's whole life.
 type Claims struct {
 	jwt.RegisteredClaims
 	Tier string `json:"tier"`
