@@ -3,6 +3,7 @@ package identity
 
 import (
 	"context"
+	"crypto/subtle"
 	"fmt"
 	"net/mail"
 	"strings"
@@ -76,7 +77,10 @@ type Session struct {
 
 // --- registration & sign-in ---
 
-func (s *Service) Register(ctx context.Context, email, password, displayName, userAgent string) (*Session, error) {
+func (s *Service) Register(ctx context.Context, email, password, displayName, signupCode, userAgent string) (*Session, error) {
+	if err := s.checkSignupCode(signupCode); err != nil {
+		return nil, err
+	}
 	normalized, err := normalizeEmail(email)
 	if err != nil {
 		return nil, err
@@ -145,6 +149,26 @@ func (s *Service) Login(ctx context.Context, email, password, userAgent string) 
 
 	tier := s.tierFor(ctx, account.ID)
 	return s.startSession(ctx, account, tier, userAgent)
+}
+
+// checkSignupCode gates registration when GARAGE_SIGNUP_CODE is set, turning the
+// open signup form into a shared-secret invite.
+//
+// The comparison is constant time. A byte-by-byte early exit would let anyone
+// who can reach the form recover the code one character at a time from response
+// latency, which on a home network is a realistic rather than theoretical attack.
+func (s *Service) checkSignupCode(presented string) error {
+	if !s.cfg.SignupRestricted() {
+		return nil
+	}
+	expected := []byte(s.cfg.SignupCode)
+	got := []byte(strings.TrimSpace(presented))
+	if subtle.ConstantTimeCompare(got, expected) != 1 {
+		return httpx.Invalid(map[string]string{
+			"signup_code": "That invite code is not correct.",
+		})
+	}
+	return nil
 }
 
 var errInvalidCredentials = httpx.Unauthorized("That email and password combination is not recognised.")

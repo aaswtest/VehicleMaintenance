@@ -6,12 +6,23 @@ import { Field, FormError, SubmitButton } from "@/components/form";
 import { signUp } from "@/lib/actions/auth";
 import type { FormState } from "@/lib/client";
 
-export function SignUpForm() {
+export function SignUpForm({ inviteRequired = false }: { inviteRequired?: boolean }) {
   const [state, action] = useActionState<FormState, FormData>(signUp, {});
 
   return (
     <form action={action}>
       <FormError message={state.error} />
+
+      {inviteRequired && (
+        <Field
+          label="Invite code"
+          name="signup_code"
+          required
+          autoComplete="off"
+          hint="Ask whoever runs this server for the code."
+          error={state.fields?.signup_code}
+        />
+      )}
 
       <Field label="Name" name="display_name" autoComplete="name" error={state.fields?.display_name} />
       <Field

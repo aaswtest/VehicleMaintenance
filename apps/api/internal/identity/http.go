@@ -40,6 +40,8 @@ type registerRequest struct {
 	Email       string `json:"email"`
 	Password    string `json:"password"`
 	DisplayName string `json:"display_name"`
+	// Required only when the server sets GARAGE_SIGNUP_CODE.
+	SignupCode string `json:"signup_code"`
 }
 
 func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
@@ -48,7 +50,7 @@ func (h *Handler) register(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, err)
 		return
 	}
-	session, err := h.svc.Register(r.Context(), req.Email, req.Password, req.DisplayName, r.UserAgent())
+	session, err := h.svc.Register(r.Context(), req.Email, req.Password, req.DisplayName, req.SignupCode, r.UserAgent())
 	if err != nil {
 		httpx.Fail(w, r, err)
 		return

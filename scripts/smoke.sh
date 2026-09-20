@@ -13,7 +13,7 @@
 # pass against a malformed request — worse than no check at all.
 set -uo pipefail
 
-API="${API:-http://localhost:8080}"
+API="${API:-http://localhost:8081}"
 JSON='Content-Type: application/json'
 EMAIL="smoke-$(date +%s)-$RANDOM@example.com"
 PASSWORD="a-long-enough-password"

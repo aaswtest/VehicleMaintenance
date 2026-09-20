@@ -23,8 +23,29 @@ import (
 	"github.com/alanmorrison/garage-logbook/apps/api/internal/worker"
 )
 
+// usageError is a mistake in how the command was invoked, rather than a failure
+// while running it.
+//
+// It is printed plainly on stderr because routing a usage message through the
+// structured logger renders its newlines as \n escapes and buries the text
+// behind a timestamp and a level — close to unreadable for someone who has just
+// mistyped a command and needs to see the argument list.
+type usageError struct{ err error }
+
+func (u usageError) Error() string { return u.err.Error() }
+func (u usageError) Unwrap() error { return u.err }
+
+func usageErrorf(format string, a ...any) error {
+	return usageError{fmt.Errorf(format, a...)}
+}
+
 func main() {
 	if err := run(); err != nil {
+		var invocation usageError
+		if errors.As(err, &invocation) {
+			fmt.Fprintln(os.Stderr, invocation.Error())
+			os.Exit(2)
+		}
 		slog.Error("fatal", "error", err)
 		os.Exit(1)
 	}
@@ -39,6 +60,8 @@ Usage:
   garage worker              Run the background job pool
   garage migrate [up|down|status|reset]
                              Apply database migrations (default: up)
+  garage admin [list|grant|revoke]
+                             Inspect and adjust accounts from the shell
 `)
 }
 
@@ -68,11 +91,13 @@ func run() error {
 			direction = os.Args[2]
 		}
 		return runMigrate(ctx, cfg, direction)
+	case "admin":
+		return runAdmin(ctx, cfg, os.Args[2:])
 	case "-h", "--help", "help":
 		fmt.Println(usage())
 		return nil
 	default:
-		return fmt.Errorf("unknown mode %q\n\n%s", mode, usage())
+		return usageErrorf("unknown mode %q\n\n%s", mode, usage())
 	}
 }
 

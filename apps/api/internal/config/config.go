@@ -14,23 +14,22 @@ import (
 )
 
 type Config struct {
-	Env        string
-	HTTPAddr   string
-	PublicURL  string
-	WebOrigin  string
-	Database   Database
-	Auth       Auth
-	S3         S3
-	Billing    Billing
-	VPICBase   string
-	LogLevel   string
+	Env       string
+	HTTPAddr  string
+	WebOrigin string
+	Database  Database
+	Auth      Auth
+	S3        S3
+	Billing   Billing
+	VPICBase  string
+	LogLevel  string
 }
 
 type Database struct {
-	URL          string
-	MaxConns     int32
-	MinConns     int32
-	MaxConnIdle  time.Duration
+	URL         string
+	MaxConns    int32
+	MinConns    int32
+	MaxConnIdle time.Duration
 }
 
 type Auth struct {
@@ -41,7 +40,15 @@ type Auth struct {
 	AppleTeamID     string
 	AppleKeyID      string
 	ApplePrivateKey string
+	// SignupCode, when set, gates registration behind a shared secret. It is the
+	// smallest thing that turns an open signup form into an invite: adequate for
+	// a household or a private beta, and explicitly not a per-person invite
+	// system (that needs a table and a way to send mail, neither of which exists).
+	SignupCode string
 }
+
+// SignupRestricted reports whether registration requires an invite code.
+func (a Auth) SignupRestricted() bool { return a.SignupCode != "" }
 
 // AppleEnabled reports whether Sign in with Apple is configured. When it is not,
 // the route is still mounted but returns 501 rather than failing at startup —
@@ -72,9 +79,12 @@ func (b Billing) StripeEnabled() bool { return b.StripeSecretKey != "" }
 
 func Load() (Config, error) {
 	cfg := Config{
-		Env:       env("GARAGE_ENV", "development"),
-		HTTPAddr:  env("GARAGE_HTTP_ADDR", "127.0.0.1:8080"),
-		PublicURL: env("GARAGE_PUBLIC_URL", "http://localhost:8080"),
+		Env: env("GARAGE_ENV", "development"),
+		// 8081 rather than 8080 on purpose: 8080 is the single most contended
+		// port on a developer machine, and a second service already bound to
+		// 127.0.0.1:8080 will silently win for localhost traffic while this one
+		// still binds the wildcard — producing responses from the wrong backend.
+		HTTPAddr:  env("GARAGE_HTTP_ADDR", "127.0.0.1:8081"),
 		WebOrigin: env("GARAGE_WEB_ORIGIN", "http://localhost:3000"),
 		LogLevel:  env("GARAGE_LOG_LEVEL", "info"),
 		VPICBase:  env("GARAGE_VPIC_BASE_URL", "https://vpic.nhtsa.dot.gov/api/vehicles"),
@@ -92,6 +102,7 @@ func Load() (Config, error) {
 			AppleTeamID:     env("GARAGE_APPLE_TEAM_ID", ""),
 			AppleKeyID:      env("GARAGE_APPLE_KEY_ID", ""),
 			ApplePrivateKey: env("GARAGE_APPLE_PRIVATE_KEY", ""),
+			SignupCode:      env("GARAGE_SIGNUP_CODE", ""),
 		},
 		S3: S3{
 			Endpoint:     env("GARAGE_S3_ENDPOINT", ""),

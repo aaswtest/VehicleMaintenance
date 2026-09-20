@@ -65,3 +65,20 @@ SET tier         = EXCLUDED.tier,
     external_ref = EXCLUDED.external_ref,
     unlocked_at  = EXCLUDED.unlocked_at
 RETURNING *;
+
+-- Operator listing for `garage admin list`. The casts are explicit so sqlc emits
+-- plain non-pointer types rather than nullable ones for the COALESCE results.
+--
+-- name: ListAccountsWithEntitlement :many
+SELECT
+    a.id,
+    a.email,
+    a.display_name,
+    a.created_at,
+    COALESCE(e.tier, 'free')::text   AS tier,
+    COALESCE(e.source, 'none')::text AS source,
+    (SELECT count(*) FROM vehicles v
+      WHERE v.account_id = a.id AND v.deleted_at IS NULL)::bigint AS vehicle_count
+FROM accounts a
+LEFT JOIN entitlements e ON e.account_id = a.id
+ORDER BY a.created_at;

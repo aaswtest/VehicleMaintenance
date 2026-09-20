@@ -251,6 +251,61 @@ func (q *Queries) LinkAppleSubject(ctx context.Context, arg LinkAppleSubjectPara
 	return i, err
 }
 
+const listAccountsWithEntitlement = `-- name: ListAccountsWithEntitlement :many
+SELECT
+    a.id,
+    a.email,
+    a.display_name,
+    a.created_at,
+    COALESCE(e.tier, 'free')::text   AS tier,
+    COALESCE(e.source, 'none')::text AS source,
+    (SELECT count(*) FROM vehicles v
+      WHERE v.account_id = a.id AND v.deleted_at IS NULL)::bigint AS vehicle_count
+FROM accounts a
+LEFT JOIN entitlements e ON e.account_id = a.id
+ORDER BY a.created_at
+`
+
+type ListAccountsWithEntitlementRow struct {
+	ID           uuid.UUID
+	Email        string
+	DisplayName  string
+	CreatedAt    time.Time
+	Tier         string
+	Source       string
+	VehicleCount int64
+}
+
+// Operator listing for `garage admin list`. The casts are explicit so sqlc emits
+// plain non-pointer types rather than nullable ones for the COALESCE results.
+func (q *Queries) ListAccountsWithEntitlement(ctx context.Context) ([]ListAccountsWithEntitlementRow, error) {
+	rows, err := q.db.Query(ctx, listAccountsWithEntitlement)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ListAccountsWithEntitlementRow{}
+	for rows.Next() {
+		var i ListAccountsWithEntitlementRow
+		if err := rows.Scan(
+			&i.ID,
+			&i.Email,
+			&i.DisplayName,
+			&i.CreatedAt,
+			&i.Tier,
+			&i.Source,
+			&i.VehicleCount,
+		); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
+
 const revokeRefreshToken = `-- name: RevokeRefreshToken :exec
 UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL
 `

@@ -31,13 +31,13 @@ func NewVINDecoder(baseURL string) *VINDecoder {
 // VINDecodeResult is the subset of vPIC's ~140 fields worth prefilling a form
 // with.
 type VINDecodeResult struct {
-	VIN         string `json:"vin"`
-	Make        string `json:"make"`
-	Model       string `json:"model"`
-	ModelYear   *int32 `json:"model_year"`
-	Trim        string `json:"trim"`
-	Engine      string `json:"engine"`
-	BodyStyle   string `json:"body_style"`
+	VIN       string `json:"vin"`
+	Make      string `json:"make"`
+	Model     string `json:"model"`
+	ModelYear *int32 `json:"model_year"`
+	Trim      string `json:"trim"`
+	Engine    string `json:"engine"`
+	BodyStyle string `json:"body_style"`
 	// Suggested, not authoritative: the owner may override it, and a project car
 	// with a swapped engine usually will.
 	PlatformKey string `json:"platform_key"`

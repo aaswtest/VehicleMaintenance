@@ -101,6 +101,27 @@ worker: ## Run the background job pool
 web: ## Run just the web app
 	cd apps/web && pnpm dev
 
+.PHONY: lan
+lan: ## Run both halves for testing from other devices on your home network
+	@$(call with_env) \
+	ip=$$(ipconfig getifaddr en0 2>/dev/null || ipconfig getifaddr en1 2>/dev/null); \
+	if [ -z "$$ip" ]; then echo "Could not find a network address — are you on Wi-Fi?"; exit 1; fi; \
+	export GARAGE_WEB_ORIGIN="http://$$ip:3000"; \
+	export GARAGE_HTTP_ADDR=":8081"; \
+	export GARAGE_DEV_ORIGINS="$$ip"; \
+	echo ""; \
+	echo "  Open on another machine:  http://$$ip:3000"; \
+	echo "  API:                      http://$$ip:8081"; \
+	echo ""; \
+	trap 'kill 0' EXIT INT TERM; \
+	(cd $(API_DIR) && go run ./cmd/garage api) & \
+	(cd apps/web && pnpm dev) & \
+	wait
+
+.PHONY: admin
+admin: ## Operator commands, e.g. make admin ARGS="list"
+	@$(call with_env) cd $(API_DIR) && go run ./cmd/garage admin $(ARGS)
+
 # --- quality ---
 
 .PHONY: test

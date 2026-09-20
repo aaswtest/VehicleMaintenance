@@ -98,11 +98,17 @@ export class GarageClient {
 
   // --- auth ---
 
-  register(email: string, password: string, displayName = ""): Promise<Session> {
+  register(
+    email: string,
+    password: string,
+    displayName = "",
+    signupCode = "",
+  ): Promise<Session> {
     return this.request("POST", "/v1/auth/register", {
       email,
       password,
       display_name: displayName,
+      signup_code: signupCode,
     });
   }
 

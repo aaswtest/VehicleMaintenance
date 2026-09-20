@@ -236,13 +236,13 @@ func (s *Service) Create(ctx context.Context, accountID uuid.UUID, tier string, 
 
 		if in.InitialOdometerMeters != nil && *in.InitialOdometerMeters > 0 {
 			if _, err := q.UpsertOdometerReading(ctx, sqlcgen.UpsertOdometerReadingParams{
-				ID:              uuid.New(),
-				AccountID:       accountID,
-				VehicleID:       row.ID,
-				RecordedOn:      time.Now().UTC().Truncate(24 * time.Hour),
-				OdometerMeters:  *in.InitialOdometerMeters,
-				Source:          "manual",
-				Note:            "Starting odometer",
+				ID:             uuid.New(),
+				AccountID:      accountID,
+				VehicleID:      row.ID,
+				RecordedOn:     time.Now().UTC().Truncate(24 * time.Hour),
+				OdometerMeters: *in.InitialOdometerMeters,
+				Source:         "manual",
+				Note:           "Starting odometer",
 			}); err != nil {
 				return fmt.Errorf("create initial odometer reading: %w", err)
 			}

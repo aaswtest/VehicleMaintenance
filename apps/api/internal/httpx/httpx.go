@@ -42,9 +42,9 @@ func newErr(status int, code, message string) *Error {
 	return &Error{Status: status, Code: code, Message: message}
 }
 
-func BadRequest(code, msg string) *Error   { return newErr(http.StatusBadRequest, code, msg) }
-func Unauthorized(msg string) *Error       { return newErr(http.StatusUnauthorized, "unauthorized", msg) }
-func Forbidden(code, msg string) *Error    { return newErr(http.StatusForbidden, code, msg) }
+func BadRequest(code, msg string) *Error { return newErr(http.StatusBadRequest, code, msg) }
+func Unauthorized(msg string) *Error     { return newErr(http.StatusUnauthorized, "unauthorized", msg) }
+func Forbidden(code, msg string) *Error  { return newErr(http.StatusForbidden, code, msg) }
 func NotFound(resource string) *Error {
 	return newErr(http.StatusNotFound, "not_found", resource+" not found")
 }

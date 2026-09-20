@@ -26,7 +26,7 @@ export interface StoredSession {
 }
 
 export function apiBaseUrl(): string {
-  return process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080";
+  return process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8081";
 }
 
 /** A client with no credentials, for the sign-in and registration calls. */
@@ -59,11 +59,30 @@ export function parseSession(raw: string | undefined): StoredSession | null {
   }
 }
 
+/**
+ * Whether to mark the session cookie `Secure`.
+ *
+ * Deriving this from NODE_ENV alone breaks local network testing. A production
+ * build served over plain http:// to a phone would set `Secure`, the browser
+ * would discard the cookie, and sign-in would silently loop back to the form
+ * with no error anywhere. Browsers exempt `http://localhost` from that rule but
+ * *not* `http://192.168.x.x`, so the failure only appears once you leave the dev
+ * machine — the worst kind of bug to meet for the first time on a phone.
+ *
+ * GARAGE_COOKIE_SECURE makes the choice explicit and still defaults to on in
+ * production, so a real HTTPS deployment is unaffected.
+ */
+function cookieSecure(): boolean {
+  const configured = process.env.GARAGE_COOKIE_SECURE;
+  if (configured) return configured === "true";
+  return process.env.NODE_ENV === "production";
+}
+
 export function cookieOptions(expiresAt: string) {
   return {
     httpOnly: true,
     sameSite: "lax" as const,
-    secure: process.env.NODE_ENV === "production",
+    secure: cookieSecure(),
     path: "/",
     expires: new Date(expiresAt),
   };

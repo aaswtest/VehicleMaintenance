@@ -14,9 +14,10 @@ bin/
 .turbo/
 
 # env
-.env
-.env.local
-.env.*.local
+# Broad on purpose: a bare `.env` rule leaves .env.bak, .env.save and any
+# editor backup committable, and those hold the same secrets as .env.
+.env*
+!.env.example
 
 # go
 vendor/

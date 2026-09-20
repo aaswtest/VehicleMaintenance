@@ -4,10 +4,10 @@ import "testing"
 
 func TestNormalizeVIN(t *testing.T) {
 	tests := map[string]string{
-		"1hgcm82633a004352":     "1HGCM82633A004352",
-		"  WBA3A5C51DF123456 ":  "WBA3A5C51DF123456",
-		"WBA-3A5C5-1DF123456":   "WBA3A5C51DF123456",
-		"WBA 3A5C5 1DF123456":   "WBA3A5C51DF123456",
+		"1hgcm82633a004352":    "1HGCM82633A004352",
+		"  WBA3A5C51DF123456 ": "WBA3A5C51DF123456",
+		"WBA-3A5C5-1DF123456":  "WBA3A5C51DF123456",
+		"WBA 3A5C5 1DF123456":  "WBA3A5C51DF123456",
 	}
 	for input, want := range tests {
 		if got := NormalizeVIN(input); got != want {
@@ -61,13 +61,13 @@ func TestCheckDigitIsAdvisoryOnly(t *testing.T) {
 
 func TestSlugify(t *testing.T) {
 	tests := map[string]string{
-		"BMW":               "bmw",
-		"3 Series":          "3-series",
-		"  Land Rover  ":    "land-rover",
-		"Mercedes-Benz":     "mercedes-benz",
-		"E90 / 330i":        "e90-330i",
-		"!!!":               "",
-		"":                  "",
+		"BMW":            "bmw",
+		"3 Series":       "3-series",
+		"  Land Rover  ": "land-rover",
+		"Mercedes-Benz":  "mercedes-benz",
+		"E90 / 330i":     "e90-330i",
+		"!!!":            "",
+		"":               "",
 	}
 	for input, want := range tests {
 		if got := Slugify(input); got != want {

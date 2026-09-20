@@ -52,7 +52,7 @@ export async function middleware(request: NextRequest) {
 
   // Rotate. A failure here means the token was revoked or replayed, so the only
   // safe response is to drop the session and ask for a fresh sign-in.
-  const baseUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8080";
+  const baseUrl = process.env.NEXT_PUBLIC_API_URL ?? "http://localhost:8081";
   try {
     const apiResponse = await fetch(`${baseUrl}/v1/auth/refresh`, {
       method: "POST",

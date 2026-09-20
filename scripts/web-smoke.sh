@@ -2,7 +2,7 @@
 # Drives the web app the way a browser would: real form posts, real cookies.
 set -uo pipefail
 
-WEB="http://localhost:3000"
+WEB="${WEB:-http://localhost:3000}"
 JAR=$(mktemp)
 EMAIL="web-$(date +%s)-$RANDOM@example.com"
 PASSWORD="a-long-enough-password"
@@ -35,7 +35,7 @@ contains_text() {
 # Next.js server actions are posted to the page URL with a Next-Action header
 # carrying the action id. Rather than reverse-engineer those ids, this drives the
 # app through the API for setup and checks that the rendered pages agree.
-API="http://localhost:8080"
+API="${API:-http://localhost:8081}"
 session=$(curl -sS -X POST "$API/v1/auth/register" -H 'Content-Type: application/json' \
   -d "{\"email\":\"$EMAIL\",\"password\":\"$PASSWORD\",\"display_name\":\"Web Smoke\"}")
 ACCESS=$(printf '%s' "$session" | jq -r .access_token)

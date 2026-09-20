@@ -36,9 +36,11 @@ export async function signUp(_prev: FormState, formData: FormData): Promise<Form
   const email = String(formData.get("email") ?? "");
   const password = String(formData.get("password") ?? "");
   const displayName = String(formData.get("display_name") ?? "");
+  // Sent always; the API ignores it unless GARAGE_SIGNUP_CODE is set.
+  const signupCode = String(formData.get("signup_code") ?? "");
 
   try {
-    const session = await anonymousClient().register(email, password, displayName);
+    const session = await anonymousClient().register(email, password, displayName, signupCode);
     await writeSession(session);
   } catch (error) {
     return toFormState(error);

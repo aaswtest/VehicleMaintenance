@@ -71,15 +71,15 @@ func TestToMetersRejectsBadInput(t *testing.T) {
 
 func TestNormalizeUnit(t *testing.T) {
 	tests := map[string]string{
-		"km":         UnitKilometers,
-		"KM":         UnitKilometers,
+		"km":           UnitKilometers,
+		"KM":           UnitKilometers,
 		" Kilometres ": UnitKilometers,
-		"metric":     UnitKilometers,
-		"mi":         UnitMiles,
-		"Miles":      UnitMiles,
-		"imperial":   UnitMiles,
-		"parsecs":    "",
-		"":           "",
+		"metric":       UnitKilometers,
+		"mi":           UnitMiles,
+		"Miles":        UnitMiles,
+		"imperial":     UnitMiles,
+		"parsecs":      "",
+		"":             "",
 	}
 	for input, want := range tests {
 		if got := NormalizeUnit(input); got != want {
@@ -114,11 +114,11 @@ func TestLineTotalCents(t *testing.T) {
 	tests := []struct {
 		unitCost, quantityMilli, want int64
 	}{
-		{1000, 1000, 1000},   // 1 x $10.00
-		{1000, 4000, 4000},   // 4 x $10.00
-		{1299, 2500, 3248},   // 2.5 x $12.99 = $32.475, rounds to $32.48
-		{0, 3000, 0},         // free part
-		{999, 500, 500},      // 0.5 x $9.99 = $4.995, rounds to $5.00
+		{1000, 1000, 1000}, // 1 x $10.00
+		{1000, 4000, 4000}, // 4 x $10.00
+		{1299, 2500, 3248}, // 2.5 x $12.99 = $32.475, rounds to $32.48
+		{0, 3000, 0},       // free part
+		{999, 500, 500},    // 0.5 x $9.99 = $4.995, rounds to $5.00
 	}
 	for _, tc := range tests {
 		if got := LineTotalCents(tc.unitCost, tc.quantityMilli); got != tc.want {
