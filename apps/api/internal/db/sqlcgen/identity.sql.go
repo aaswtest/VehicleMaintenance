@@ -354,6 +354,43 @@ func (q *Queries) ListAccountsWithEntitlement(ctx context.Context) ([]ListAccoun
 	return items, nil
 }
 
+const lockAccountSessions = `-- name: LockAccountSessions :one
+SELECT id FROM accounts WHERE id = $1 FOR UPDATE
+`
+
+func (q *Queries) LockAccountSessions(ctx context.Context, id uuid.UUID) (uuid.UUID, error) {
+	row := q.db.QueryRow(ctx, lockAccountSessions, id)
+	var id_2 uuid.UUID
+	err := row.Scan(&id_2)
+	return id_2, err
+}
+
+const lockRefreshAccount = `-- name: LockRefreshAccount :one
+SELECT id, email, password_hash, apple_subject, display_name, distance_unit, currency, locale, created_at, updated_at FROM accounts WHERE id = (
+    SELECT account_id FROM refresh_tokens WHERE token_hash = $1
+) FOR UPDATE
+`
+
+// Serialize refresh, replay revocation and logout by account. Read the token
+// in a separate statement after acquiring this lock for a fresh snapshot.
+func (q *Queries) LockRefreshAccount(ctx context.Context, tokenHash []byte) (Account, error) {
+	row := q.db.QueryRow(ctx, lockRefreshAccount, tokenHash)
+	var i Account
+	err := row.Scan(
+		&i.ID,
+		&i.Email,
+		&i.PasswordHash,
+		&i.AppleSubject,
+		&i.DisplayName,
+		&i.DistanceUnit,
+		&i.Currency,
+		&i.Locale,
+		&i.CreatedAt,
+		&i.UpdatedAt,
+	)
+	return i, err
+}
+
 const recordCheckout = `-- name: RecordCheckout :exec
 INSERT INTO checkout_sessions (id, account_id, price_id)
 VALUES ($1, $2, $3)
@@ -371,12 +408,18 @@ func (q *Queries) RecordCheckout(ctx context.Context, arg RecordCheckoutParams) 
 	return err
 }
 
-const revokeRefreshToken = `-- name: RevokeRefreshToken :exec
-UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL
+const revokeRefreshSession = `-- name: RevokeRefreshSession :exec
+UPDATE refresh_tokens SET revoked_at = now()
+WHERE session_id = $1 AND account_id = $2 AND revoked_at IS NULL
 `
 
-func (q *Queries) RevokeRefreshToken(ctx context.Context, id uuid.UUID) error {
-	_, err := q.db.Exec(ctx, revokeRefreshToken, id)
+type RevokeRefreshSessionParams struct {
+	SessionID uuid.UUID
+	AccountID uuid.UUID
+}
+
+func (q *Queries) RevokeRefreshSession(ctx context.Context, arg RevokeRefreshSessionParams) error {
+	_, err := q.db.Exec(ctx, revokeRefreshSession, arg.SessionID, arg.AccountID)
 	return err
 }
 
@@ -389,8 +432,9 @@ func (q *Queries) RevokeRefreshTokensForAccount(ctx context.Context, accountID u
 	return err
 }
 
-const rotateRefreshToken = `-- name: RotateRefreshToken :exec
-UPDATE refresh_tokens SET rotated_to = $2, revoked_at = now() WHERE id = $1
+const rotateRefreshToken = `-- name: RotateRefreshToken :execrows
+UPDATE refresh_tokens SET rotated_to = $2, revoked_at = now()
+WHERE id = $1 AND revoked_at IS NULL AND rotated_to IS NULL
 `
 
 type RotateRefreshTokenParams struct {
@@ -398,9 +442,12 @@ type RotateRefreshTokenParams struct {
 	RotatedTo *uuid.UUID
 }
 
-func (q *Queries) RotateRefreshToken(ctx context.Context, arg RotateRefreshTokenParams) error {
-	_, err := q.db.Exec(ctx, rotateRefreshToken, arg.ID, arg.RotatedTo)
-	return err
+func (q *Queries) RotateRefreshToken(ctx context.Context, arg RotateRefreshTokenParams) (int64, error) {
+	result, err := q.db.Exec(ctx, rotateRefreshToken, arg.ID, arg.RotatedTo)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const setAccountPasswordHash = `-- name: SetAccountPasswordHash :exec

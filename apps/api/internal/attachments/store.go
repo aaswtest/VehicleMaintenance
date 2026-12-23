@@ -3,6 +3,8 @@ package attachments
 import (
 	"context"
 	"fmt"
+	"net/url"
+	"strings"
 	"time"
 
 	"github.com/aws/aws-sdk-go-v2/aws"
@@ -67,14 +69,27 @@ func NewObjectStore(ctx context.Context, cfg config.S3) (*ObjectStore, error) {
 func (s *ObjectStore) Enabled() bool { return s.enabled }
 
 // PresignUpload returns a URL the client PUTs the file to directly.
-func (s *ObjectStore) PresignUpload(ctx context.Context, key, contentType string) (string, time.Time, error) {
+func (s *ObjectStore) PresignUpload(ctx context.Context, key, contentType string, size int64) (string, time.Time, error) {
 	req, err := s.presign.PresignPutObject(ctx, &s3.PutObjectInput{
-		Bucket:      aws.String(s.bucket),
-		Key:         aws.String(key),
-		ContentType: aws.String(contentType),
+		Bucket:        aws.String(s.bucket),
+		Key:           aws.String(key),
+		ContentType:   aws.String(contentType),
+		ContentLength: aws.Int64(size),
+		IfNoneMatch:   aws.String("*"),
 	}, s3.WithPresignExpires(uploadURLTTL))
 	if err != nil {
 		return "", time.Time{}, fmt.Errorf("presign upload: %w", err)
+	}
+	// Fail closed if an SDK change drops the size or conditional write.
+	u, err := url.Parse(req.URL)
+	if err != nil {
+		return "", time.Time{}, fmt.Errorf("invalid upload URL")
+	}
+	signed := ";" + u.Query().Get("X-Amz-SignedHeaders") + ";"
+	for _, name := range []string{"content-length", "if-none-match", "content-type"} {
+		if !strings.Contains(signed, ";"+name+";") {
+			return "", time.Time{}, fmt.Errorf("missing signed upload header %s", name)
+		}
 	}
 	return req.URL, time.Now().Add(uploadURLTTL), nil
 }

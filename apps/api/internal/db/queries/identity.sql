@@ -35,11 +35,23 @@ RETURNING *;
 -- name: GetRefreshTokenByHash :one
 SELECT * FROM refresh_tokens WHERE token_hash = $1;
 
--- name: RotateRefreshToken :exec
-UPDATE refresh_tokens SET rotated_to = $2, revoked_at = now() WHERE id = $1;
+-- Serialize refresh, replay revocation and logout by account. Read the token
+-- in a separate statement after acquiring this lock for a fresh snapshot.
+-- name: LockRefreshAccount :one
+SELECT * FROM accounts WHERE id = (
+    SELECT account_id FROM refresh_tokens WHERE token_hash = $1
+) FOR UPDATE;
 
--- name: RevokeRefreshToken :exec
-UPDATE refresh_tokens SET revoked_at = now() WHERE id = $1 AND revoked_at IS NULL;
+-- name: LockAccountSessions :one
+SELECT id FROM accounts WHERE id = $1 FOR UPDATE;
+
+-- name: RotateRefreshToken :execrows
+UPDATE refresh_tokens SET rotated_to = $2, revoked_at = now()
+WHERE id = $1 AND revoked_at IS NULL AND rotated_to IS NULL;
+
+-- name: RevokeRefreshSession :exec
+UPDATE refresh_tokens SET revoked_at = now()
+WHERE session_id = $1 AND account_id = $2 AND revoked_at IS NULL;
 
 -- name: RevokeRefreshTokensForAccount :exec
 UPDATE refresh_tokens SET revoked_at = now() WHERE account_id = $1 AND revoked_at IS NULL;

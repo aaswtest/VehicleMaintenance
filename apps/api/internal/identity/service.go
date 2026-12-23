@@ -293,10 +293,10 @@ func (s *Service) LinkApple(ctx context.Context, id uuid.UUID, token, password s
 // --- sessions ---
 
 func (s *Service) startSession(ctx context.Context, account sqlcgen.Account, tier, userAgent string) (*Session, error) {
-	return s.issueSession(ctx, account, tier, userAgent, uuid.New())
+	return s.issueSession(ctx, s.store.Queries, account, tier, userAgent, uuid.New())
 }
 
-func (s *Service) issueSession(ctx context.Context, account sqlcgen.Account, tier, userAgent string, sessionID uuid.UUID) (*Session, error) {
+func (s *Service) issueSession(ctx context.Context, q *sqlcgen.Queries, account sqlcgen.Account, tier, userAgent string, sessionID uuid.UUID) (*Session, error) {
 	accessToken, accessExpiry, err := s.tokens.issueAccessToken(account.ID, tier)
 	if err != nil {
 		return nil, httpx.Internal(err)
@@ -308,7 +308,7 @@ func (s *Service) issueSession(ctx context.Context, account sqlcgen.Account, tie
 	}
 	refreshExpiry := time.Now().Add(s.cfg.RefreshTokenTTL)
 
-	if _, err := s.store.CreateRefreshToken(ctx, sqlcgen.CreateRefreshTokenParams{
+	if _, err := q.CreateRefreshToken(ctx, sqlcgen.CreateRefreshTokenParams{
 		AccountID: account.ID,
 		TokenHash: hash,
 		SessionID: sessionID,
@@ -337,48 +337,59 @@ func (s *Service) Refresh(ctx context.Context, presented, userAgent string) (*Se
 		return nil, httpx.Unauthorized("A refresh token is required.")
 	}
 
-	row, err := s.store.GetRefreshTokenByHash(ctx, hashRefreshToken(presented))
-	if err != nil {
-		if db.IsNotFound(err) {
-			return nil, httpx.Unauthorized("That session is no longer valid. Please sign in again.")
+	hash := hashRefreshToken(presented)
+	var session *Session
+	var replay bool
+	err := s.store.InTx(ctx, func(q *sqlcgen.Queries) error {
+		account, err := q.LockRefreshAccount(ctx, hash)
+		if err != nil {
+			return err
 		}
-		return nil, httpx.Internal(fmt.Errorf("lookup refresh token: %w", err))
-	}
-
-	if row.RotatedTo != nil || row.RevokedAt != nil {
-		if err := s.store.RevokeRefreshTokensForAccount(ctx, row.AccountID); err != nil {
-			return nil, httpx.Internal(fmt.Errorf("revoke reused session family: %w", err))
+		row, err := q.GetRefreshTokenByHash(ctx, hash)
+		if err != nil {
+			return err
 		}
-		return nil, httpx.Unauthorized("That session was already used and has been revoked. Please sign in again.")
+		if row.RotatedTo != nil || row.RevokedAt != nil {
+			// Return the authentication error only after the revocation commits.
+			replay = true
+			return q.RevokeRefreshTokensForAccount(ctx, account.ID)
+		}
+		if !time.Now().Before(row.ExpiresAt) {
+			return httpx.Unauthorized("That session has expired. Please sign in again.")
+		}
+		if _, err = s.limits.Reserve("refresh-session", row.SessionID.String(), 30, time.Minute); err != nil {
+			return err
+		}
+		tier := "free"
+		ent, err := q.GetEntitlement(ctx, account.ID)
+		if err == nil {
+			tier = ent.Tier
+		} else if !db.IsNotFound(err) {
+			return err
+		}
+		session, err = s.issueSession(ctx, q, account, tier, userAgent, row.SessionID)
+		if err != nil {
+			return err
+		}
+		successor, err := q.GetRefreshTokenByHash(ctx, hashRefreshToken(session.RefreshToken))
+		if err != nil {
+			return err
+		}
+		n, err := q.RotateRefreshToken(ctx, sqlcgen.RotateRefreshTokenParams{ID: row.ID, RotatedTo: &successor.ID})
+		if err != nil {
+			return err
+		}
+		if n != 1 {
+			return httpx.Unauthorized("That session is no longer valid.")
+		}
+		return nil
+	})
+	if db.IsNotFound(err) || (err == nil && replay) {
+		return nil, httpx.Unauthorized("That session is no longer valid. Please sign in again.")
 	}
-	if time.Now().After(row.ExpiresAt) {
-		return nil, httpx.Unauthorized("That session has expired. Please sign in again.")
-	}
-
-	account, err := s.store.GetAccountByID(ctx, row.AccountID)
 	if err != nil {
-		return nil, httpx.Internal(fmt.Errorf("load account for refresh: %w", err))
-	}
-
-	if _, err := s.limits.Reserve("refresh-session", row.SessionID.String(), 30, time.Minute); err != nil {
 		return nil, err
 	}
-	session, err := s.issueSession(ctx, account, s.tierFor(ctx, account.ID), userAgent, row.SessionID)
-	if err != nil {
-		return nil, err
-	}
-
-	newRow, err := s.store.GetRefreshTokenByHash(ctx, hashRefreshToken(session.RefreshToken))
-	if err != nil {
-		return nil, httpx.Internal(fmt.Errorf("reload rotated token: %w", err))
-	}
-	if err := s.store.RotateRefreshToken(ctx, sqlcgen.RotateRefreshTokenParams{
-		ID:        row.ID,
-		RotatedTo: &newRow.ID,
-	}); err != nil {
-		return nil, httpx.Internal(fmt.Errorf("mark token rotated: %w", err))
-	}
-
 	return session, nil
 }
 
@@ -386,22 +397,31 @@ func (s *Service) Logout(ctx context.Context, presented string) error {
 	if presented == "" {
 		return nil
 	}
-	row, err := s.store.GetRefreshTokenByHash(ctx, hashRefreshToken(presented))
-	if err != nil {
-		// Already gone: logout is idempotent.
+	hash := hashRefreshToken(presented)
+	err := s.store.InTx(ctx, func(q *sqlcgen.Queries) error {
+		account, err := q.LockRefreshAccount(ctx, hash)
+		if err != nil {
+			return err
+		}
+		row, err := q.GetRefreshTokenByHash(ctx, hash)
+		if err != nil {
+			return err
+		}
+		return q.RevokeRefreshSession(ctx, sqlcgen.RevokeRefreshSessionParams{SessionID: row.SessionID, AccountID: account.ID})
+	})
+	if db.IsNotFound(err) {
 		return nil
 	}
-	if err := s.store.RevokeRefreshToken(ctx, row.ID); err != nil {
-		return httpx.Internal(fmt.Errorf("revoke refresh token: %w", err))
-	}
-	return nil
+	return err
 }
 
 func (s *Service) LogoutEverywhere(ctx context.Context, accountID uuid.UUID) error {
-	if err := s.store.RevokeRefreshTokensForAccount(ctx, accountID); err != nil {
-		return httpx.Internal(fmt.Errorf("revoke all sessions: %w", err))
-	}
-	return nil
+	return s.store.InTx(ctx, func(q *sqlcgen.Queries) error {
+		if _, err := q.LockAccountSessions(ctx, accountID); err != nil {
+			return err
+		}
+		return q.RevokeRefreshTokensForAccount(ctx, accountID)
+	})
 }
 
 // --- profile ---

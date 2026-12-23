@@ -1,10 +1,6 @@
 // Package worker runs the background job pool.
 //
-// The queue is River, backed by the same Postgres as the application (§04), so
-// Phase 1 has no Redis or SQS to operate. Only one job exists at this stage —
-// pruning expired refresh tokens — but the pool, migrations and periodic
-// scheduling are in place, which is what Phase 2's nightly projection run and
-// Phase 3's OCR pipeline plug into.
+// River schedules token and attachment cleanup using PostgreSQL.
 package worker
 
 import (
@@ -19,6 +15,7 @@ import (
 	"github.com/riverqueue/river/riverdriver/riverpgxv5"
 	"github.com/riverqueue/river/rivermigrate"
 
+	"github.com/alanmorrison/garage-logbook/apps/api/internal/attachments"
 	"github.com/alanmorrison/garage-logbook/apps/api/internal/db"
 )
 
@@ -41,6 +38,19 @@ func (w *cleanupExpiredTokensWorker) Work(ctx context.Context, _ *river.Job[Clea
 	return nil
 }
 
+type CleanupUploadsArgs struct{}
+
+func (CleanupUploadsArgs) Kind() string { return "cleanup_uploads" }
+
+type cleanupUploadsWorker struct {
+	river.WorkerDefaults[CleanupUploadsArgs]
+	service *attachments.Service
+}
+
+func (w *cleanupUploadsWorker) Work(ctx context.Context, _ *river.Job[CleanupUploadsArgs]) error {
+	return w.service.CleanupUploads(ctx)
+}
+
 // Pool owns the River client.
 type Pool struct {
 	client *river.Client[pgx.Tx]
@@ -61,12 +71,13 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 
 // New builds the job pool. maxWorkers of zero picks a small default suited to
 // the single modest instance the plan budgets for (§12).
-func New(store *db.Store, maxWorkers int) (*Pool, error) {
+func New(store *db.Store, objects *attachments.ObjectStore, maxWorkers int) (*Pool, error) {
 	if maxWorkers <= 0 {
 		maxWorkers = 5
 	}
 
 	workers := river.NewWorkers()
+	river.AddWorker(workers, &cleanupUploadsWorker{service: attachments.NewService(store, objects)})
 	river.AddWorker(workers, &cleanupExpiredTokensWorker{store: store})
 
 	client, err := river.NewClient(riverpgxv5.New(store.Pool), &river.Config{
@@ -75,6 +86,7 @@ func New(store *db.Store, maxWorkers int) (*Pool, error) {
 		},
 		Workers: workers,
 		PeriodicJobs: []*river.PeriodicJob{
+			river.NewPeriodicJob(river.PeriodicInterval(15*time.Minute), func() (river.JobArgs, *river.InsertOpts) { return CleanupUploadsArgs{}, nil }, &river.PeriodicJobOpts{RunOnStart: true}),
 			river.NewPeriodicJob(
 				river.PeriodicInterval(24*time.Hour),
 				func() (river.JobArgs, *river.InsertOpts) {

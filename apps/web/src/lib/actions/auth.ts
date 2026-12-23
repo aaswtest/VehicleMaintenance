@@ -1,5 +1,6 @@
 "use server";
 
+import { safeNext } from "@/lib/redirect";
 import { redirect } from "next/navigation";
 
 import { toFormState, type FormState } from "@/lib/client";
@@ -10,13 +11,6 @@ import { anonymousClient, clearSession, readSession, writeSession } from "@/lib/
  * rather than inside it — otherwise the catch would swallow the navigation and
  * report it as a form error.
  */
-
-function safeNext(raw: FormDataEntryValue | null): string {
-  const value = typeof raw === "string" ? raw : "";
-  // Only same-site paths: an attacker-supplied absolute URL here would turn the
-  // sign-in form into an open redirect.
-  return value.startsWith("/") && !value.startsWith("//") ? value : "/garage";
-}
 
 export async function signIn(_prev: FormState, formData: FormData): Promise<FormState> {
   const email = String(formData.get("email") ?? "");

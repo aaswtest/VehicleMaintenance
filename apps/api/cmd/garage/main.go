@@ -17,6 +17,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alanmorrison/garage-logbook/apps/api/internal/attachments"
 	"github.com/alanmorrison/garage-logbook/apps/api/internal/config"
 	"github.com/alanmorrison/garage-logbook/apps/api/internal/db"
 	"github.com/alanmorrison/garage-logbook/apps/api/internal/server"
@@ -176,7 +177,11 @@ func runWorker(ctx context.Context, cfg config.Config) error {
 	}
 	defer store.Close()
 
-	pool, err := worker.New(store, 0)
+	objects, err := attachments.NewObjectStore(ctx, cfg.S3)
+	if err != nil {
+		return err
+	}
+	pool, err := worker.New(store, objects, 0)
 	if err != nil {
 		return err
 	}

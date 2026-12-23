@@ -7,9 +7,46 @@ package sqlcgen
 
 import (
 	"context"
+	"time"
 
 	"github.com/google/uuid"
 )
+
+const claimExpiredUploads = `-- name: ClaimExpiredUploads :many
+UPDATE attachments SET status = CASE WHEN deleted_at IS NULL THEN 'failed' ELSE 'pending' END
+WHERE id IN (
+    SELECT a.id FROM attachments a
+    WHERE a.status IN ('pending','failed') AND a.created_at < $1
+      AND (a.status = 'pending' OR a.deleted_at IS NULL)
+    ORDER BY a.updated_at LIMIT 500 FOR UPDATE SKIP LOCKED
+) AND status IN ('pending','failed')
+RETURNING id, object_key
+`
+
+type ClaimExpiredUploadsRow struct {
+	ID        uuid.UUID
+	ObjectKey string
+}
+
+func (q *Queries) ClaimExpiredUploads(ctx context.Context, createdAt time.Time) ([]ClaimExpiredUploadsRow, error) {
+	rows, err := q.db.Query(ctx, claimExpiredUploads, createdAt)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	items := []ClaimExpiredUploadsRow{}
+	for rows.Next() {
+		var i ClaimExpiredUploadsRow
+		if err := rows.Scan(&i.ID, &i.ObjectKey); err != nil {
+			return nil, err
+		}
+		items = append(items, i)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return items, nil
+}
 
 const createAttachment = `-- name: CreateAttachment :one
 INSERT INTO attachments (
@@ -63,6 +100,16 @@ func (q *Queries) CreateAttachment(ctx context.Context, arg CreateAttachmentPara
 		&i.DeletedAt,
 	)
 	return i, err
+}
+
+const finishUploadCleanup = `-- name: FinishUploadCleanup :exec
+UPDATE attachments SET deleted_at = COALESCE(deleted_at, now()), status = 'failed'
+WHERE id = $1 AND (status = 'failed' OR deleted_at IS NOT NULL)
+`
+
+func (q *Queries) FinishUploadCleanup(ctx context.Context, id uuid.UUID) error {
+	_, err := q.db.Exec(ctx, finishUploadCleanup, id)
+	return err
 }
 
 const getAttachment = `-- name: GetAttachment :one
@@ -189,19 +236,18 @@ func (q *Queries) ListAttachmentsForVehicle(ctx context.Context, arg ListAttachm
 }
 
 const markAttachmentUploaded = `-- name: MarkAttachmentUploaded :one
-UPDATE attachments SET status = 'uploaded', byte_size = COALESCE($1, byte_size)
-WHERE id = $2 AND account_id = $3 AND deleted_at IS NULL
+UPDATE attachments SET status = 'uploaded'
+WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL AND status = 'pending'
 RETURNING id, account_id, vehicle_id, service_record_id, kind, object_key, mime, byte_size, sha256, original_filename, status, created_at, updated_at, deleted_at
 `
 
 type MarkAttachmentUploadedParams struct {
-	ByteSize  *int64
 	ID        uuid.UUID
 	AccountID uuid.UUID
 }
 
 func (q *Queries) MarkAttachmentUploaded(ctx context.Context, arg MarkAttachmentUploadedParams) (Attachment, error) {
-	row := q.db.QueryRow(ctx, markAttachmentUploaded, arg.ByteSize, arg.ID, arg.AccountID)
+	row := q.db.QueryRow(ctx, markAttachmentUploaded, arg.ID, arg.AccountID)
 	var i Attachment
 	err := row.Scan(
 		&i.ID,
@@ -222,8 +268,23 @@ func (q *Queries) MarkAttachmentUploaded(ctx context.Context, arg MarkAttachment
 	return i, err
 }
 
+const rejectAttachment = `-- name: RejectAttachment :exec
+UPDATE attachments SET status = 'failed'
+WHERE id = $1 AND account_id = $2 AND status = 'pending'
+`
+
+type RejectAttachmentParams struct {
+	ID        uuid.UUID
+	AccountID uuid.UUID
+}
+
+func (q *Queries) RejectAttachment(ctx context.Context, arg RejectAttachmentParams) error {
+	_, err := q.db.Exec(ctx, rejectAttachment, arg.ID, arg.AccountID)
+	return err
+}
+
 const softDeleteAttachment = `-- name: SoftDeleteAttachment :one
-UPDATE attachments SET deleted_at = now()
+UPDATE attachments SET deleted_at = now(), status = 'pending'
 WHERE id = $1 AND account_id = $2 AND deleted_at IS NULL
 RETURNING id, account_id, vehicle_id, service_record_id, kind, object_key, mime, byte_size, sha256, original_filename, status, created_at, updated_at, deleted_at
 `
@@ -233,6 +294,7 @@ type SoftDeleteAttachmentParams struct {
 	AccountID uuid.UUID
 }
 
+// Queue a final sweep after the PUT URL expires, even for a deleted upload.
 func (q *Queries) SoftDeleteAttachment(ctx context.Context, arg SoftDeleteAttachmentParams) (Attachment, error) {
 	row := q.db.QueryRow(ctx, softDeleteAttachment, arg.ID, arg.AccountID)
 	var i Attachment

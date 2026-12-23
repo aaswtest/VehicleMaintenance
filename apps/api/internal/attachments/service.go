@@ -63,6 +63,8 @@ type UploadTicket struct {
 	// The client must send this exact Content-Type on the PUT: it is part of
 	// what the URL was signed over, so any other value is rejected by S3.
 	ContentType string `json:"content_type"`
+	// Send these on PUT with an exact-length body. Browsers set Content-Length.
+	RequiredHeaders map[string]string `json:"required_headers"`
 }
 
 type CreateInput struct {
@@ -107,7 +109,8 @@ func (s *Service) CreateUpload(ctx context.Context, accountID uuid.UUID, in Crea
 		fields["kind"] = "Must be vehicle_photo, receipt or document."
 	}
 
-	extension, mimeOK := allowedMimes[strings.ToLower(strings.TrimSpace(in.Mime))]
+	in.Mime = strings.ToLower(strings.TrimSpace(in.Mime))
+	extension, mimeOK := allowedMimes[in.Mime]
 	if !mimeOK {
 		fields["mime"] = "Must be a JPEG, PNG, HEIC, WebP or PDF."
 	}
@@ -178,16 +181,17 @@ func (s *Service) CreateUpload(ctx context.Context, accountID uuid.UUID, in Crea
 		return nil, httpx.Internal(fmt.Errorf("create attachment: %w", err))
 	}
 
-	uploadURL, expiresAt, err := s.objects.PresignUpload(ctx, objectKey, in.Mime)
+	uploadURL, expiresAt, err := s.objects.PresignUpload(ctx, objectKey, in.Mime, in.ByteSize)
 	if err != nil {
 		return nil, httpx.Internal(err)
 	}
 
 	return &UploadTicket{
-		Attachment:  toAttachment(row),
-		UploadURL:   uploadURL,
-		ExpiresAt:   expiresAt,
-		ContentType: in.Mime,
+		Attachment:      toAttachment(row),
+		UploadURL:       uploadURL,
+		ExpiresAt:       expiresAt,
+		ContentType:     in.Mime,
+		RequiredHeaders: map[string]string{"If-None-Match": "*", "Content-Type": in.Mime},
 	}, nil
 }
 
@@ -203,16 +207,33 @@ func (s *Service) MarkUploaded(ctx context.Context, accountID, attachmentID uuid
 		return nil, httpx.Internal(fmt.Errorf("get attachment: %w", err))
 	}
 
+	if row.Status == "uploaded" {
+		out := toAttachment(row)
+		return &out, nil
+	}
+	if row.Status != "pending" {
+		return nil, httpx.Conflict("upload_closed", "Request a new upload ticket.")
+	}
 	size, err := s.objects.HeadObject(ctx, row.ObjectKey)
 	if err != nil {
 		return nil, httpx.BadRequest("upload_not_found",
 			"That file has not finished uploading yet.").WithCause(err)
 	}
 
+	if size <= 0 || size > maxAttachmentBytes || size != row.ByteSize {
+		// Do not remove the object until any outstanding write URL has expired.
+		if err := s.store.RejectAttachment(ctx, sqlcgen.RejectAttachmentParams{ID: row.ID, AccountID: accountID}); err != nil {
+			return nil, httpx.Internal(err)
+		}
+		return nil, httpx.Invalid(map[string]string{"byte_size": "The stored size must match the declared size and be at most 25 MiB."})
+	}
 	updated, err := s.store.MarkAttachmentUploaded(ctx, sqlcgen.MarkAttachmentUploadedParams{
-		ID: attachmentID, AccountID: accountID, ByteSize: &size,
+		ID: attachmentID, AccountID: accountID,
 	})
 	if err != nil {
+		if db.IsNotFound(err) {
+			return nil, httpx.Conflict("upload_closed", "This upload has already closed.")
+		}
 		return nil, httpx.Internal(fmt.Errorf("mark attachment uploaded: %w", err))
 	}
 
@@ -337,4 +358,27 @@ func truncate(s string, max int) string {
 		return s
 	}
 	return s[:max]
+}
+
+// CleanupUploads only removes unconfirmed files after the write ticket expires.
+// A failed deletion leaves the failed row visible to the next sweep.
+func (s *Service) CleanupUploads(ctx context.Context) error {
+	if !s.objects.Enabled() {
+		return nil
+	}
+	rows, err := s.store.ClaimExpiredUploads(ctx, time.Now().Add(-uploadURLTTL-15*time.Minute))
+	if err != nil {
+		return err
+	}
+	var lastErr error
+	for _, row := range rows {
+		if err := s.objects.DeleteObject(ctx, row.ObjectKey); err != nil {
+			lastErr = err
+			continue
+		}
+		if err := s.store.FinishUploadCleanup(ctx, row.ID); err != nil {
+			lastErr = err
+		}
+	}
+	return lastErr
 }
