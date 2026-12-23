@@ -37,8 +37,12 @@ func newStripeClient(secretKey, webhookSecret, priceID string) *stripeClient {
 	}
 }
 
-// createCheckoutSession opens a one-time payment session and returns its URL.
-func (c *stripeClient) createCheckoutSession(ctx context.Context, accountID, email, successURL, cancelURL string) (string, error) {
+type stripeSession struct {
+	ID  string `json:"id"`
+	URL string `json:"url"`
+}
+
+func (c *stripeClient) createCheckoutSession(ctx context.Context, accountID, email, successURL, cancelURL string) (*stripeSession, error) {
 	form := url.Values{}
 	form.Set("mode", "payment")
 	form.Set("line_items[0][price]", c.priceID)
@@ -48,6 +52,7 @@ func (c *stripeClient) createCheckoutSession(ctx context.Context, accountID, ema
 	// Carried back on the webhook; this is how a payment is matched to an account.
 	form.Set("client_reference_id", accountID)
 	form.Set("metadata[account_id]", accountID)
+	form.Set("metadata[price_id]", c.priceID)
 	if email != "" {
 		form.Set("customer_email", email)
 	}
@@ -55,45 +60,45 @@ func (c *stripeClient) createCheckoutSession(ctx context.Context, accountID, ema
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		"https://api.stripe.com/v1/checkout/sessions", strings.NewReader(form.Encode()))
 	if err != nil {
-		return "", fmt.Errorf("build checkout request: %w", err)
+		return nil, fmt.Errorf("build checkout request: %w", err)
 	}
 	req.Header.Set("Authorization", "Bearer "+c.secretKey)
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 	// Stripe replays a retried request rather than double-charging.
-	req.Header.Set("Idempotency-Key", "checkout-"+accountID)
+	req.Header.Set("Idempotency-Key", "checkout-"+accountID+"-"+c.priceID)
 
 	resp, err := c.http.Do(req)
 	if err != nil {
-		return "", fmt.Errorf("call stripe: %w", err)
+		return nil, fmt.Errorf("call stripe: %w", err)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 	if err != nil {
-		return "", fmt.Errorf("read stripe response: %w", err)
+		return nil, fmt.Errorf("read stripe response: %w", err)
 	}
 	if resp.StatusCode != http.StatusOK {
-		return "", fmt.Errorf("stripe returned %s: %s", resp.Status, string(body))
+		return nil, fmt.Errorf("stripe returned %s", resp.Status)
 	}
 
-	var session struct {
-		URL string `json:"url"`
-	}
+	var session stripeSession
 	if err := json.Unmarshal(body, &session); err != nil {
-		return "", fmt.Errorf("decode stripe session: %w", err)
+		return nil, fmt.Errorf("decode stripe session: %w", err)
 	}
-	if session.URL == "" {
-		return "", fmt.Errorf("stripe session has no url")
+	if session.ID == "" || session.URL == "" {
+		return nil, fmt.Errorf("stripe session has no url")
 	}
-	return session.URL, nil
+	return &session, nil
 }
 
 // webhookEvent is the slice of a Stripe event this service acts on.
 type webhookEvent struct {
+	Live bool   `json:"livemode"`
 	ID   string `json:"id"`
 	Type string `json:"type"`
 	Data struct {
 		Object struct {
+			Mode              string            `json:"mode"`
 			ID                string            `json:"id"`
 			ClientReferenceID string            `json:"client_reference_id"`
 			PaymentStatus     string            `json:"payment_status"`

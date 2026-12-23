@@ -26,7 +26,7 @@ export default async function SettingsPage({
         </div>
       </div>
 
-      {unlocked && (
+      {unlocked && entitlement.tier === "lifetime" && (
         <div className="notice notice-good">
           <strong>Unlocked.</strong> Your garage is no longer capped.
         </div>
@@ -74,17 +74,21 @@ export default async function SettingsPage({
                   <strong>{entitlement.vehicle_limit}</strong> free vehicles. Unlocking is a single
                   payment — there is no subscription.
                 </p>
-                {!entitlement.stripe_configured && (
+                {entitlement.development_stub && (
                   <div className="notice notice-warn small">
                     Stripe is not configured on this server, so unlocking here grants the
                     entitlement directly without taking payment. That is the development path.
                   </div>
                 )}
-                <form action={startCheckout}>
-                  <button type="submit" className="btn btn-primary">
-                    Unlock the full garage
-                  </button>
-                </form>
+                {entitlement.stripe_configured || entitlement.development_stub ? (
+                  <form action={startCheckout}>
+                    <button type="submit" className="btn btn-primary">
+                      Unlock the full garage
+                    </button>
+                  </form>
+                ) : (
+                  <p className="small muted">Checkout is currently unavailable.</p>
+                )}
               </>
             )}
           </div>

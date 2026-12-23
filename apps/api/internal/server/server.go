@@ -50,7 +50,7 @@ func New(ctx context.Context, cfg config.Config, store *db.Store) (http.Handler,
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
-	r.Use(middleware.RealIP)
+	r.Use(httpx.ClientAddress(cfg.TrustedProxies))
 	r.Use(middleware.Recoverer)
 	r.Use(httpx.RequestLogger)
 	r.Use(middleware.Timeout(30 * time.Second))

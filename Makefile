@@ -125,11 +125,15 @@ admin: ## Operator commands, e.g. make admin ARGS="list"
 # --- quality ---
 
 .PHONY: test
-test: test-api test-core ## Run every unit test
+test: test-api test-core test-web ## Run every unit test
 
 .PHONY: test-api
 test-api: ## Run the Go tests
 	cd $(API_DIR) && go test ./...
+
+.PHONY: test-web
+test-web: ## Run the web security tests
+	cd apps/web && node --test --experimental-strip-types src/lib/*.test.ts
 
 .PHONY: test-core
 test-core: ## Run the shared TypeScript tests

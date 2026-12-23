@@ -25,11 +25,11 @@ RETURNING *;
 UPDATE accounts SET password_hash = $2 WHERE id = $1;
 
 -- name: LinkAppleSubject :one
-UPDATE accounts SET apple_subject = $2 WHERE id = $1 RETURNING *;
+UPDATE accounts SET apple_subject = $2 WHERE id = $1 AND apple_subject IS NULL RETURNING *;
 
 -- name: CreateRefreshToken :one
-INSERT INTO refresh_tokens (account_id, token_hash, expires_at, user_agent)
-VALUES ($1, $2, $3, $4)
+INSERT INTO refresh_tokens (account_id, token_hash, expires_at, user_agent, session_id)
+VALUES ($1, $2, $3, $4, $5)
 RETURNING *;
 
 -- name: GetRefreshTokenByHash :one
@@ -90,3 +90,22 @@ ORDER BY a.created_at;
 --
 -- name: AccountExists :one
 SELECT EXISTS(SELECT 1 FROM accounts WHERE id = $1);
+
+-- name: RecordCheckout :exec
+INSERT INTO checkout_sessions (id, account_id, price_id)
+VALUES ($1, $2, $3)
+ON CONFLICT (id) DO NOTHING;
+
+-- name: FulfillCheckout :execrows
+-- Mark paid and grant in one statement. Concurrent retries cannot re-grant
+-- a previously processed payment, even after an operator revokes access.
+WITH paid AS (
+    UPDATE checkout_sessions SET fulfilled_at = now()
+    WHERE checkout_sessions.id = $1 AND checkout_sessions.account_id = $2 AND price_id = $3 AND fulfilled_at IS NULL
+    RETURNING account_id, id
+)
+INSERT INTO entitlements (account_id, tier, source, external_ref, unlocked_at)
+SELECT account_id, 'lifetime', 'stripe', id, now() FROM paid
+ON CONFLICT (account_id) DO UPDATE SET
+    tier = EXCLUDED.tier, source = EXCLUDED.source,
+    external_ref = EXCLUDED.external_ref, unlocked_at = EXCLUDED.unlocked_at;

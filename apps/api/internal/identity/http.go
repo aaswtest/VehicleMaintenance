@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
@@ -23,16 +24,17 @@ func NewHandler(svc *Service) *Handler { return &Handler{svc: svc} }
 
 // PublicRoutes mounts the unauthenticated endpoints.
 func (h *Handler) PublicRoutes(r chi.Router) {
-	r.Post("/auth/register", h.register)
-	r.Post("/auth/login", h.login)
-	r.Post("/auth/apple", h.apple)
-	r.Post("/auth/refresh", h.refresh)
-	r.Post("/auth/logout", h.logout)
+	r.With(h.svc.limits.ByIP("register", 5, time.Hour)).Post("/auth/register", h.register)
+	r.With(h.svc.limits.ByIP("login", 30, 15*time.Minute)).Post("/auth/login", h.login)
+	r.With(h.svc.limits.ByIP("apple", 15, time.Minute)).Post("/auth/apple", h.apple)
+	r.With(h.svc.limits.ByIP("refresh", 120, time.Minute)).Post("/auth/refresh", h.refresh)
+	r.With(h.svc.limits.ByIP("logout", 120, time.Minute)).Post("/auth/logout", h.logout)
 }
 
 // PrivateRoutes mounts the endpoints that require a valid access token.
 func (h *Handler) PrivateRoutes(r chi.Router) {
 	r.Get("/me", h.me)
+	r.Post("/me/apple", h.linkApple)
 	r.Patch("/me", h.updateMe)
 	r.Post("/me/logout-all", h.logoutAll)
 }
@@ -70,15 +72,22 @@ func (h *Handler) login(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, err)
 		return
 	}
+	refund, err := h.svc.limits.Reserve("login-email", strings.ToLower(strings.TrimSpace(req.Email)), 5, 15*time.Minute)
+	if err != nil {
+		httpx.Fail(w, r, err)
+		return
+	}
 	session, err := h.svc.Login(r.Context(), req.Email, req.Password, r.UserAgent())
 	if err != nil {
 		httpx.Fail(w, r, err)
 		return
 	}
+	refund()
 	httpx.Respond(w, http.StatusOK, session)
 }
 
 type appleRequest struct {
+	SignupCode    string `json:"signup_code"`
 	IdentityToken string `json:"identity_token"`
 }
 
@@ -88,12 +97,28 @@ func (h *Handler) apple(w http.ResponseWriter, r *http.Request) {
 		httpx.Fail(w, r, err)
 		return
 	}
-	session, err := h.svc.SignInWithApple(r.Context(), req.IdentityToken, r.UserAgent())
+	session, err := h.svc.SignInWithApple(r.Context(), req.IdentityToken, req.SignupCode, r.UserAgent())
 	if err != nil {
 		httpx.Fail(w, r, err)
 		return
 	}
 	httpx.Respond(w, http.StatusOK, session)
+}
+
+func (h *Handler) linkApple(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		IdentityToken string `json:"identity_token"`
+		Password      string `json:"password"`
+	}
+	if err := httpx.Decode(w, r, &req); err != nil {
+		httpx.Fail(w, r, err)
+		return
+	}
+	if err := h.svc.LinkApple(r.Context(), httpx.MustAccountID(r.Context()), req.IdentityToken, req.Password); err != nil {
+		httpx.Fail(w, r, err)
+		return
+	}
+	httpx.Respond(w, http.StatusNoContent, nil)
 }
 
 type refreshRequest struct {
@@ -191,6 +216,10 @@ func (s *Service) RequireAuth(next http.Handler) http.Handler {
 			return
 		}
 
+		if _, err := s.limits.Reserve("account", accountID.String(), 120, time.Minute); err != nil {
+			httpx.Fail(w, r, err)
+			return
+		}
 		exists, err := s.store.AccountExists(r.Context(), accountID)
 		if err != nil {
 			httpx.Fail(w, r, httpx.Internal(fmt.Errorf("verify account still exists: %w", err)))

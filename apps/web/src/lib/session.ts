@@ -1,6 +1,7 @@
 import "server-only";
 
-import { cookies } from "next/headers";
+import { clientAddressHeaders } from "./proxy";
+import { cookies, headers } from "next/headers";
 import { GarageClient } from "@garage/api";
 import type { Session } from "@garage/core";
 
@@ -31,7 +32,16 @@ export function apiBaseUrl(): string {
 
 /** A client with no credentials, for the sign-in and registration calls. */
 export function anonymousClient(): GarageClient {
-  return new GarageClient({ baseUrl: apiBaseUrl() });
+  return new GarageClient({
+    baseUrl: apiBaseUrl(),
+    fetch: async (url, init) => {
+      const outbound = new Headers(init?.headers);
+      for (const [key, value] of Object.entries(clientAddressHeaders(await headers()))) {
+        outbound.set(key, value);
+      }
+      return fetch(url, { ...init, headers: outbound });
+    },
+  });
 }
 
 export function toStoredSession(session: Session): StoredSession {

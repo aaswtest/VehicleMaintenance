@@ -1,3 +1,4 @@
+import { clientAddressHeaders } from "@/lib/proxy";
 import { NextResponse, type NextRequest } from "next/server";
 
 import {
@@ -56,11 +57,18 @@ export async function middleware(request: NextRequest) {
   try {
     const apiResponse = await fetch(`${baseUrl}/v1/auth/refresh`, {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", ...clientAddressHeaders(request.headers) },
       body: JSON.stringify({ refresh_token: session.refreshToken }),
       cache: "no-store",
     });
 
+    // A temporary throttle does not invalidate the refresh token.
+    if (apiResponse.status === 429) {
+      return new NextResponse("Too many requests. Please try again later.", {
+        status: 429,
+        headers: { "Retry-After": apiResponse.headers.get("Retry-After") ?? "60" },
+      });
+    }
     if (!apiResponse.ok) throw new Error(`refresh returned ${apiResponse.status}`);
 
     const refreshed = toStoredSession(await apiResponse.json());

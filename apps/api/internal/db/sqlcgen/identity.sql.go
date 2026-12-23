@@ -70,9 +70,9 @@ func (q *Queries) CreateAccount(ctx context.Context, arg CreateAccountParams) (A
 }
 
 const createRefreshToken = `-- name: CreateRefreshToken :one
-INSERT INTO refresh_tokens (account_id, token_hash, expires_at, user_agent)
-VALUES ($1, $2, $3, $4)
-RETURNING id, account_id, token_hash, rotated_to, revoked_at, expires_at, user_agent, created_at
+INSERT INTO refresh_tokens (account_id, token_hash, expires_at, user_agent, session_id)
+VALUES ($1, $2, $3, $4, $5)
+RETURNING id, account_id, token_hash, rotated_to, revoked_at, expires_at, user_agent, created_at, session_id
 `
 
 type CreateRefreshTokenParams struct {
@@ -80,6 +80,7 @@ type CreateRefreshTokenParams struct {
 	TokenHash []byte
 	ExpiresAt time.Time
 	UserAgent string
+	SessionID uuid.UUID
 }
 
 func (q *Queries) CreateRefreshToken(ctx context.Context, arg CreateRefreshTokenParams) (RefreshToken, error) {
@@ -88,6 +89,7 @@ func (q *Queries) CreateRefreshToken(ctx context.Context, arg CreateRefreshToken
 		arg.TokenHash,
 		arg.ExpiresAt,
 		arg.UserAgent,
+		arg.SessionID,
 	)
 	var i RefreshToken
 	err := row.Scan(
@@ -99,6 +101,7 @@ func (q *Queries) CreateRefreshToken(ctx context.Context, arg CreateRefreshToken
 		&i.ExpiresAt,
 		&i.UserAgent,
 		&i.CreatedAt,
+		&i.SessionID,
 	)
 	return i, err
 }
@@ -132,6 +135,35 @@ func (q *Queries) EnsureEntitlement(ctx context.Context, accountID uuid.UUID) (E
 		&i.UpdatedAt,
 	)
 	return i, err
+}
+
+const fulfillCheckout = `-- name: FulfillCheckout :execrows
+WITH paid AS (
+    UPDATE checkout_sessions SET fulfilled_at = now()
+    WHERE checkout_sessions.id = $1 AND checkout_sessions.account_id = $2 AND price_id = $3 AND fulfilled_at IS NULL
+    RETURNING account_id, id
+)
+INSERT INTO entitlements (account_id, tier, source, external_ref, unlocked_at)
+SELECT account_id, 'lifetime', 'stripe', id, now() FROM paid
+ON CONFLICT (account_id) DO UPDATE SET
+    tier = EXCLUDED.tier, source = EXCLUDED.source,
+    external_ref = EXCLUDED.external_ref, unlocked_at = EXCLUDED.unlocked_at
+`
+
+type FulfillCheckoutParams struct {
+	ID        string
+	AccountID uuid.UUID
+	PriceID   string
+}
+
+// Mark paid and grant in one statement. Concurrent retries cannot re-grant
+// a previously processed payment, even after an operator revokes access.
+func (q *Queries) FulfillCheckout(ctx context.Context, arg FulfillCheckoutParams) (int64, error) {
+	result, err := q.db.Exec(ctx, fulfillCheckout, arg.ID, arg.AccountID, arg.PriceID)
+	if err != nil {
+		return 0, err
+	}
+	return result.RowsAffected(), nil
 }
 
 const getAccountByAppleSubject = `-- name: GetAccountByAppleSubject :one
@@ -220,7 +252,7 @@ func (q *Queries) GetEntitlement(ctx context.Context, accountID uuid.UUID) (Enti
 }
 
 const getRefreshTokenByHash = `-- name: GetRefreshTokenByHash :one
-SELECT id, account_id, token_hash, rotated_to, revoked_at, expires_at, user_agent, created_at FROM refresh_tokens WHERE token_hash = $1
+SELECT id, account_id, token_hash, rotated_to, revoked_at, expires_at, user_agent, created_at, session_id FROM refresh_tokens WHERE token_hash = $1
 `
 
 func (q *Queries) GetRefreshTokenByHash(ctx context.Context, tokenHash []byte) (RefreshToken, error) {
@@ -235,12 +267,13 @@ func (q *Queries) GetRefreshTokenByHash(ctx context.Context, tokenHash []byte) (
 		&i.ExpiresAt,
 		&i.UserAgent,
 		&i.CreatedAt,
+		&i.SessionID,
 	)
 	return i, err
 }
 
 const linkAppleSubject = `-- name: LinkAppleSubject :one
-UPDATE accounts SET apple_subject = $2 WHERE id = $1 RETURNING id, email, password_hash, apple_subject, display_name, distance_unit, currency, locale, created_at, updated_at
+UPDATE accounts SET apple_subject = $2 WHERE id = $1 AND apple_subject IS NULL RETURNING id, email, password_hash, apple_subject, display_name, distance_unit, currency, locale, created_at, updated_at
 `
 
 type LinkAppleSubjectParams struct {
@@ -319,6 +352,23 @@ func (q *Queries) ListAccountsWithEntitlement(ctx context.Context) ([]ListAccoun
 		return nil, err
 	}
 	return items, nil
+}
+
+const recordCheckout = `-- name: RecordCheckout :exec
+INSERT INTO checkout_sessions (id, account_id, price_id)
+VALUES ($1, $2, $3)
+ON CONFLICT (id) DO NOTHING
+`
+
+type RecordCheckoutParams struct {
+	ID        string
+	AccountID uuid.UUID
+	PriceID   string
+}
+
+func (q *Queries) RecordCheckout(ctx context.Context, arg RecordCheckoutParams) error {
+	_, err := q.db.Exec(ctx, recordCheckout, arg.ID, arg.AccountID, arg.PriceID)
+	return err
 }
 
 const revokeRefreshToken = `-- name: RevokeRefreshToken :exec

@@ -130,6 +130,7 @@ export interface Entitlement {
   vehicle_limit: number | null;
   vehicles_used: number;
   stripe_configured: boolean;
+  development_stub: boolean;
 }
 
 export interface VinDecodeResult {

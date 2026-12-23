@@ -112,6 +112,17 @@ export class GarageClient {
     });
   }
 
+  signInWithApple(identityToken: string, signupCode = ""): Promise<Session> {
+    return this.request("POST", "/v1/auth/apple", {
+      identity_token: identityToken,
+      signup_code: signupCode,
+    });
+  }
+
+  linkApple(identityToken: string, password: string): Promise<void> {
+    return this.request("POST", "/v1/me/apple", { identity_token: identityToken, password });
+  }
+
   login(email: string, password: string): Promise<Session> {
     return this.request("POST", "/v1/auth/login", { email, password });
   }

@@ -43,6 +43,7 @@ type Entitlement struct {
 	UnlockedAt       *time.Time `json:"unlocked_at"`
 	VehicleLimit     *int       `json:"vehicle_limit"`
 	VehiclesUsed     int64      `json:"vehicles_used"`
+	DevelopmentStub  bool       `json:"development_stub"`
 	StripeConfigured bool       `json:"stripe_configured"`
 }
 
@@ -61,6 +62,7 @@ func (s *Service) Get(ctx context.Context, accountID uuid.UUID) (*Entitlement, e
 		Source:           row.Source,
 		UnlockedAt:       row.UnlockedAt,
 		VehiclesUsed:     used,
+		DevelopmentStub:  s.cfg.DevelopmentStub,
 		StripeConfigured: s.cfg.StripeEnabled(),
 	}
 	// A paid account has no cap; nil reads better than a sentinel number.
@@ -80,9 +82,12 @@ type CheckoutSession struct {
 
 func (s *Service) StartCheckout(ctx context.Context, accountID uuid.UUID) (*CheckoutSession, error) {
 	if !s.cfg.StripeEnabled() {
+		if !s.cfg.DevelopmentStub || s.cfg.Live {
+			return nil, &httpx.Error{Status: 503, Code: "checkout_disabled", Message: "Checkout is unavailable."}
+		}
 		// Development: unlock straight away so the whole gated path — free-tier
 		// limit, purchase, unlocked garage — is exercisable without Stripe keys.
-		if err := s.grant(ctx, accountID, "stub", "development-unlock"); err != nil {
+		if err := s.grantDevelopmentUnlock(ctx, accountID); err != nil {
 			return nil, err
 		}
 		slog.WarnContext(ctx, "granted lifetime entitlement without payment (stripe not configured)",
@@ -90,25 +95,21 @@ func (s *Service) StartCheckout(ctx context.Context, accountID uuid.UUID) (*Chec
 		return &CheckoutSession{URL: s.webOrigin + "/settings?unlocked=1", Stub: true}, nil
 	}
 
-	if s.cfg.StripePriceID == "" {
-		return nil, httpx.Internal(fmt.Errorf("GARAGE_STRIPE_PRICE_ID is not set"))
+	account, err := s.store.GetAccountByID(ctx, accountID)
+	if err != nil {
+		return nil, httpx.Internal(fmt.Errorf("load checkout account: %w", err))
 	}
-
-	// Prefilling the address saves a step at checkout and lets Stripe's receipt
-	// reach the right person.
-	var email string
-	if account, err := s.store.GetAccountByID(ctx, accountID); err == nil {
-		email = account.Email
-	}
-
-	url, err := s.stripe.createCheckoutSession(ctx, accountID.String(), email,
+	session, err := s.stripe.createCheckoutSession(ctx, accountID.String(), account.Email,
 		s.webOrigin+"/settings?unlocked=1",
 		s.webOrigin+"/settings?checkout=cancelled",
 	)
 	if err != nil {
 		return nil, httpx.Internal(fmt.Errorf("create checkout session: %w", err))
 	}
-	return &CheckoutSession{URL: url}, nil
+	if err := s.store.RecordCheckout(ctx, sqlcgen.RecordCheckoutParams{ID: session.ID, AccountID: accountID, PriceID: s.cfg.StripePriceID}); err != nil {
+		return nil, httpx.Internal(err)
+	}
+	return &CheckoutSession{URL: session.URL}, nil
 }
 
 // HandleWebhook authenticates and applies a Stripe event.
@@ -116,7 +117,7 @@ func (s *Service) StartCheckout(ctx context.Context, accountID uuid.UUID) (*Chec
 // It reads the raw body itself rather than taking a decoded struct, because the
 // signature is over the exact bytes Stripe sent — re-encoding would invalidate it.
 func (s *Service) HandleWebhook(w http.ResponseWriter, r *http.Request) error {
-	if !s.cfg.StripeEnabled() || s.cfg.StripeWebhookSecret == "" {
+	if !s.cfg.StripeEnabled() {
 		return &httpx.Error{
 			Status:  http.StatusNotImplemented,
 			Code:    "stripe_not_configured",
@@ -137,60 +138,37 @@ func (s *Service) HandleWebhook(w http.ResponseWriter, r *http.Request) error {
 
 	// Anything else is acknowledged and ignored: returning non-2xx would make
 	// Stripe retry an event this service will never act on.
-	if event.Type != "checkout.session.completed" {
+	if event.Type != "checkout.session.completed" && event.Type != "checkout.session.async_payment_succeeded" {
 		return nil
 	}
-	object := event.Data.Object
-	if object.PaymentStatus != "paid" {
+	obj := event.Data.Object
+	if obj.PaymentStatus != "paid" || obj.Mode != "payment" || event.Live != s.cfg.Live || obj.ID == "" || obj.Metadata["price_id"] != s.cfg.StripePriceID || obj.ClientReferenceID != obj.Metadata["account_id"] {
 		return nil
 	}
-
-	rawAccountID := object.ClientReferenceID
-	if rawAccountID == "" {
-		rawAccountID = object.Metadata["account_id"]
-	}
-	accountID, err := uuid.Parse(rawAccountID)
+	accountID, err := uuid.Parse(obj.ClientReferenceID)
 	if err != nil {
-		slog.ErrorContext(r.Context(), "paid checkout session has no usable account id",
-			"session_id", object.ID, "event_id", event.ID)
-		// Acknowledged: retrying cannot fix a malformed reference, and this needs
-		// a human to reconcile rather than an endless redelivery loop.
 		return nil
 	}
-
-	if err := s.grant(r.Context(), accountID, "stripe", object.ID); err != nil {
-		return err
+	count, err := s.store.FulfillCheckout(r.Context(), sqlcgen.FulfillCheckoutParams{ID: obj.ID, AccountID: accountID, PriceID: s.cfg.StripePriceID})
+	if err != nil {
+		return httpx.Internal(err)
 	}
-	slog.InfoContext(r.Context(), "unlocked account from stripe checkout",
-		"account_id", accountID, "session_id", object.ID)
+	if count > 0 {
+		slog.InfoContext(r.Context(), "fulfilled checkout", "account_id", accountID)
+	}
 	return nil
 }
 
-// grant is idempotent: replaying the same webhook re-writes the same row.
-func (s *Service) grant(ctx context.Context, accountID uuid.UUID, source, externalRef string) error {
+func (s *Service) grantDevelopmentUnlock(ctx context.Context, accountID uuid.UUID) error {
 	now := time.Now()
 	if _, err := s.store.UpsertEntitlement(ctx, sqlcgen.UpsertEntitlementParams{
 		AccountID:   accountID,
 		Tier:        "lifetime",
-		Source:      normalizeSource(source),
-		ExternalRef: externalRef,
+		Source:      "manual",
+		ExternalRef: "development-unlock",
 		UnlockedAt:  &now,
 	}); err != nil {
 		return httpx.Internal(fmt.Errorf("grant entitlement: %w", err))
 	}
 	return nil
-}
-
-// normalizeSource maps an internal label onto the values the schema allows.
-func normalizeSource(source string) string {
-	switch source {
-	case "stripe":
-		return "stripe"
-	case "appstore":
-		return "appstore"
-	default:
-		// The development stub is recorded as a manual grant, so a real
-		// environment can tell it apart from a genuine purchase.
-		return "manual"
-	}
 }

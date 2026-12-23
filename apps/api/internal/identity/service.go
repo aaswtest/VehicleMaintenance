@@ -21,6 +21,7 @@ import (
 )
 
 type Service struct {
+	limits *httpx.Limits
 	store  *db.Store
 	tokens *tokenIssuer
 	apple  *appleVerifier
@@ -29,6 +30,7 @@ type Service struct {
 
 func NewService(store *db.Store, cfg config.Auth) *Service {
 	return &Service{
+		limits: httpx.NewLimits(),
 		store:  store,
 		tokens: newTokenIssuer(cfg.JWTSecret, cfg.AccessTokenTTL, cfg.RefreshTokenTTL),
 		apple:  newAppleVerifier(cfg.AppleClientID),
@@ -78,7 +80,7 @@ type Session struct {
 // --- registration & sign-in ---
 
 func (s *Service) Register(ctx context.Context, email, password, displayName, signupCode, userAgent string) (*Session, error) {
-	if err := s.checkSignupCode(signupCode); err != nil {
+	if err := s.checkSignupCode(ctx, signupCode); err != nil {
 		return nil, err
 	}
 	normalized, err := normalizeEmail(email)
@@ -157,13 +159,16 @@ func (s *Service) Login(ctx context.Context, email, password, userAgent string) 
 // The comparison is constant time. A byte-by-byte early exit would let anyone
 // who can reach the form recover the code one character at a time from response
 // latency, which on a home network is a realistic rather than theoretical attack.
-func (s *Service) checkSignupCode(presented string) error {
+func (s *Service) checkSignupCode(ctx context.Context, presented string) error {
 	if !s.cfg.SignupRestricted() {
 		return nil
 	}
 	expected := []byte(s.cfg.SignupCode)
 	got := []byte(strings.TrimSpace(presented))
 	if subtle.ConstantTimeCompare(got, expected) != 1 {
+		if _, err := s.limits.Reserve("invite", httpx.ClientIP(ctx), 5, 15*time.Minute); err != nil {
+			return err
+		}
 		return httpx.Invalid(map[string]string{
 			"signup_code": "That invite code is not correct.",
 		})
@@ -183,7 +188,7 @@ func bcryptDummyCompare(password string) {
 // SignInWithApple verifies an Apple identity token and signs in or creates the
 // matching account. Apple only sends the email on the very first authorisation,
 // so the subject is the durable key.
-func (s *Service) SignInWithApple(ctx context.Context, identityToken, userAgent string) (*Session, error) {
+func (s *Service) SignInWithApple(ctx context.Context, identityToken, signupCode, userAgent string) (*Session, error) {
 	if !s.cfg.AppleEnabled() {
 		return nil, &httpx.Error{
 			Status:  501,
@@ -206,31 +211,16 @@ func (s *Service) SignInWithApple(ctx context.Context, identityToken, userAgent 
 		return nil, httpx.Internal(fmt.Errorf("lookup apple account: %w", err))
 	}
 
-	// No account for this subject. If the verified email already exists, link
-	// the two rather than creating a duplicate garage.
-	if claims.Email != "" {
-		existing, lookupErr := s.store.GetAccountByEmail(ctx, strings.ToLower(claims.Email))
-		if lookupErr == nil {
-			linked, linkErr := s.store.LinkAppleSubject(ctx, sqlcgen.LinkAppleSubjectParams{
-				ID:           existing.ID,
-				AppleSubject: &claims.Subject,
-			})
-			if linkErr != nil {
-				return nil, httpx.Internal(fmt.Errorf("link apple subject: %w", linkErr))
-			}
-			return s.startSession(ctx, linked, s.tierFor(ctx, linked.ID), userAgent)
-		}
-		if !db.IsNotFound(lookupErr) {
-			return nil, httpx.Internal(fmt.Errorf("lookup account by email: %w", lookupErr))
-		}
+	// Never infer ownership of a local account from a matching Apple email.
+	email, err := verifiedAppleEmail(claims)
+	if err != nil {
+		return nil, err
 	}
-
-	email := strings.ToLower(claims.Email)
-	if email == "" {
-		// Apple withheld the address (private relay, or a repeat authorisation).
-		// A synthetic address keeps the NOT NULL contract without inventing a
-		// deliverable one.
-		email = fmt.Sprintf("apple-%s@users.noreply.garage-logbook.app", claims.Subject)
+	if _, err = s.limits.Reserve("register", httpx.ClientIP(ctx), 5, time.Hour); err != nil {
+		return nil, err
+	}
+	if err = s.checkSignupCode(ctx, signupCode); err != nil {
+		return nil, err
 	}
 
 	account, err = s.store.CreateAccount(ctx, sqlcgen.CreateAccountParams{
@@ -242,6 +232,9 @@ func (s *Service) SignInWithApple(ctx context.Context, identityToken, userAgent 
 		Locale:       "en-US",
 	})
 	if err != nil {
+		if db.IsUniqueViolation(err, "") {
+			return nil, httpx.Conflict("apple_link_required", "Sign in to your existing account to link Apple.")
+		}
 		return nil, httpx.Internal(fmt.Errorf("create apple account: %w", err))
 	}
 	if _, err := s.store.EnsureEntitlement(ctx, account.ID); err != nil {
@@ -250,9 +243,60 @@ func (s *Service) SignInWithApple(ctx context.Context, identityToken, userAgent 
 	return s.startSession(ctx, account, "free", userAgent)
 }
 
+func verifiedAppleEmail(claims *appleClaims) (string, error) {
+	email, err := normalizeEmail(claims.Email)
+	if err != nil || !claims.EmailVerified {
+		return "", httpx.Forbidden("apple_email_unverified", "A verified Apple email is required.")
+	}
+	return email, nil
+}
+
+// LinkApple requires the bearer session, fresh password confirmation and proof
+// of the same email at Apple. SQL prevents both replacement and reassignment.
+func (s *Service) LinkApple(ctx context.Context, id uuid.UUID, token, password string) error {
+	if !s.cfg.AppleEnabled() {
+		return httpx.Forbidden("apple_not_configured", "Apple is disabled.")
+	}
+	refund, err := s.limits.Reserve("link", id.String(), 5, 15*time.Minute)
+	if err != nil {
+		return err
+	}
+	account, err := s.store.GetAccountByID(ctx, id)
+	if err != nil {
+		return httpx.Internal(err)
+	}
+	if account.PasswordHash == nil || bcrypt.CompareHashAndPassword([]byte(*account.PasswordHash), []byte(password)) != nil {
+		return errInvalidCredentials
+	}
+	claims, err := s.apple.verify(ctx, token)
+	if err != nil {
+		return httpx.Unauthorized("Invalid Apple token.")
+	}
+	email, err := verifiedAppleEmail(claims)
+	if err != nil {
+		return err
+	}
+	if email != account.Email {
+		return httpx.Forbidden("email_mismatch", "The verified Apple email must match this account.")
+	}
+	_, err = s.store.LinkAppleSubject(ctx, sqlcgen.LinkAppleSubjectParams{ID: id, AppleSubject: &claims.Subject})
+	if db.IsNotFound(err) || db.IsUniqueViolation(err, "") {
+		return httpx.Conflict("already_linked", "This account or Apple identity is already linked.")
+	}
+	if err != nil {
+		return httpx.Internal(err)
+	}
+	refund()
+	return nil
+}
+
 // --- sessions ---
 
 func (s *Service) startSession(ctx context.Context, account sqlcgen.Account, tier, userAgent string) (*Session, error) {
+	return s.issueSession(ctx, account, tier, userAgent, uuid.New())
+}
+
+func (s *Service) issueSession(ctx context.Context, account sqlcgen.Account, tier, userAgent string, sessionID uuid.UUID) (*Session, error) {
 	accessToken, accessExpiry, err := s.tokens.issueAccessToken(account.ID, tier)
 	if err != nil {
 		return nil, httpx.Internal(err)
@@ -267,6 +311,7 @@ func (s *Service) startSession(ctx context.Context, account sqlcgen.Account, tie
 	if _, err := s.store.CreateRefreshToken(ctx, sqlcgen.CreateRefreshTokenParams{
 		AccountID: account.ID,
 		TokenHash: hash,
+		SessionID: sessionID,
 		ExpiresAt: refreshExpiry,
 		UserAgent: truncate(userAgent, 400),
 	}); err != nil {
@@ -315,7 +360,10 @@ func (s *Service) Refresh(ctx context.Context, presented, userAgent string) (*Se
 		return nil, httpx.Internal(fmt.Errorf("load account for refresh: %w", err))
 	}
 
-	session, err := s.startSession(ctx, account, s.tierFor(ctx, account.ID), userAgent)
+	if _, err := s.limits.Reserve("refresh-session", row.SessionID.String(), 30, time.Minute); err != nil {
+		return nil, err
+	}
+	session, err := s.issueSession(ctx, account, s.tierFor(ctx, account.ID), userAgent, row.SessionID)
 	if err != nil {
 		return nil, err
 	}

@@ -7,6 +7,7 @@ package config
 
 import (
 	"fmt"
+	"net/netip"
 	"os"
 	"strconv"
 	"strings"
@@ -14,15 +15,16 @@ import (
 )
 
 type Config struct {
-	Env       string
-	HTTPAddr  string
-	WebOrigin string
-	Database  Database
-	Auth      Auth
-	S3        S3
-	Billing   Billing
-	VPICBase  string
-	LogLevel  string
+	TrustedProxies []netip.Prefix
+	Env            string
+	HTTPAddr       string
+	WebOrigin      string
+	Database       Database
+	Auth           Auth
+	S3             S3
+	Billing        Billing
+	VPICBase       string
+	LogLevel       string
 }
 
 type Database struct {
@@ -65,17 +67,17 @@ type S3 struct {
 }
 
 type Billing struct {
+	DevelopmentStub     bool
+	Live                bool
 	StripeSecretKey     string
 	StripeWebhookSecret string
 	StripePriceID       string
 	FreeTierVehicles    int
 }
 
-// StripeEnabled reports whether real Stripe calls should be made. With no secret
-// key the billing module runs in stub mode: checkout returns a local URL that
-// unlocks the account directly, so the whole purchase path is exercisable in
-// development without Stripe credentials.
-func (b Billing) StripeEnabled() bool { return b.StripeSecretKey != "" }
+func (b Billing) StripeEnabled() bool {
+	return b.StripeSecretKey != "" && b.StripePriceID != "" && b.StripeWebhookSecret != ""
+}
 
 func Load() (Config, error) {
 	cfg := Config{
@@ -120,6 +122,21 @@ func Load() (Config, error) {
 		},
 	}
 
+	for _, cidr := range strings.Split(os.Getenv("GARAGE_TRUSTED_PROXIES"), ",") {
+		if strings.TrimSpace(cidr) == "" {
+			continue
+		}
+		prefix, err := netip.ParsePrefix(strings.TrimSpace(cidr))
+		if err != nil {
+			return Config{}, fmt.Errorf("invalid GARAGE_TRUSTED_PROXIES: %w", err)
+		}
+		cfg.TrustedProxies = append(cfg.TrustedProxies, prefix)
+	}
+	cfg.Billing.Live = cfg.Env == "production"
+	cfg.Billing.DevelopmentStub = envBool("GARAGE_BILLING_STUB", false)
+	if cfg.Billing.DevelopmentStub && os.Getenv("GARAGE_ENV") != "development" {
+		return Config{}, fmt.Errorf("GARAGE_BILLING_STUB requires explicit GARAGE_ENV=development")
+	}
 	if err := cfg.validate(); err != nil {
 		return Config{}, err
 	}
@@ -140,6 +157,19 @@ func (c Config) validate() error {
 		}
 		if c.S3.SecretKey == "" {
 			problems = append(problems, "GARAGE_S3_SECRET_ACCESS_KEY is required in production")
+		}
+	}
+	b := c.Billing
+	if b.StripeSecretKey != "" || b.StripePriceID != "" || b.StripeWebhookSecret != "" {
+		if b.DevelopmentStub || !b.StripeEnabled() {
+			problems = append(problems, "Stripe requires secret key, webhook secret and price ID together with billing stub disabled")
+		}
+		mode := "test"
+		if c.Env == "production" {
+			mode = "live"
+		}
+		if !(strings.HasPrefix(b.StripeSecretKey, "sk_"+mode+"_") || strings.HasPrefix(b.StripeSecretKey, "rk_"+mode+"_")) || !strings.HasPrefix(b.StripePriceID, "price_") || !strings.HasPrefix(b.StripeWebhookSecret, "whsec_") {
+			problems = append(problems, "invalid Stripe configuration for "+mode+" mode")
 		}
 	}
 	if c.Billing.FreeTierVehicles < 0 {

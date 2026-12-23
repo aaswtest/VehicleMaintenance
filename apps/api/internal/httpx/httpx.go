@@ -9,17 +9,19 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"strconv"
 	"strings"
 )
 
 // Error is the single error shape the API returns. `code` is a stable machine
 // string the web client switches on; `message` is safe to show a user.
 type Error struct {
-	Status  int               `json:"-"`
-	Code    string            `json:"code"`
-	Message string            `json:"message"`
-	Fields  map[string]string `json:"fields,omitempty"`
-	cause   error
+	RetryAfter int               `json:"-"`
+	Status     int               `json:"-"`
+	Code       string            `json:"code"`
+	Message    string            `json:"message"`
+	Fields     map[string]string `json:"fields,omitempty"`
+	cause      error
 }
 
 func (e *Error) Error() string {
@@ -86,6 +88,9 @@ func Fail(w http.ResponseWriter, r *http.Request, err error) {
 	var apiErr *Error
 	if !errors.As(err, &apiErr) {
 		apiErr = Internal(err)
+	}
+	if apiErr.RetryAfter > 0 {
+		w.Header().Set("Retry-After", strconv.Itoa(apiErr.RetryAfter))
 	}
 	if apiErr.Status >= 500 {
 		slog.ErrorContext(r.Context(), "request failed",

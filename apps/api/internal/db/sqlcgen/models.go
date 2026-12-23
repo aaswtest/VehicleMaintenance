@@ -40,6 +40,13 @@ type Attachment struct {
 	DeletedAt        *time.Time
 }
 
+type CheckoutSession struct {
+	ID          string
+	AccountID   uuid.UUID
+	PriceID     string
+	FulfilledAt *time.Time
+}
+
 type Entitlement struct {
 	AccountID   uuid.UUID
 	Tier        string
@@ -107,6 +114,7 @@ type RefreshToken struct {
 	ExpiresAt time.Time
 	UserAgent string
 	CreatedAt time.Time
+	SessionID uuid.UUID
 }
 
 type ServiceDef struct {
